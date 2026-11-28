@@ -142,7 +142,7 @@ function formatInsumo(i, options = {}) {
     tamanioPaquete: i.tamanioPaquete || null,
     imagen: i.imagen || '',
     incluyeIva: i.incluyeIva ? 1 : 0,
-    porcentajeIva: (i.incluyeIva && (i.porcentajeIva === undefined || i.porcentajeIva === null || Number(i.porcentajeIva) === 0))
+    porcentajeIva: (i.incluyeIva && (i.porcentajeIva === undefined || i.porcentajeIva === null || i.porcentajeIva === ''))
       ? 19.00
       : parseFloat(i.porcentajeIva || 0),
     categoria: catNombre,
@@ -734,7 +734,11 @@ class InsumoService {
         if (insumoData.incluyeIva !== undefined) {
           const llevaIva = insumoData.incluyeIva ? 1 : 0;
           insumo.incluyeIva = llevaIva;
-          insumo.porcentajeIva = llevaIva ? (parseFloat(insumoData.porcentajeIva) || 19.00) : 0.00;
+          insumo.porcentajeIva = llevaIva
+            ? (insumoData.porcentajeIva !== undefined && insumoData.porcentajeIva !== null && insumoData.porcentajeIva !== ''
+              ? parseFloat(insumoData.porcentajeIva)
+              : 19.00)
+            : 0.00;
         }
       }
 
@@ -1111,6 +1115,195 @@ class InsumoService {
 
   static async deleteExpiredLotesByInsumo(idInsumo, options = {}) {
     return this._removeExpiredLotes(idInsumo, null, options);
+  }
+
+  /**
+   * Descarta una cantidad específica o todo el stock sin fecha de caducidad
+   * (lotes con fechaVencimiento null o stock base sin lote), registrando observación en trazabilidad.
+   */
+  static async discardLotesSinFecha(idInsumo, payload = {}, options = {}) {
+    const insumoId = parseInt(idInsumo, 10);
+    if (!insumoId || isNaN(insumoId)) {
+      const error = new Error('ID de insumo no válido');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const {
+      idLote = null,
+      cantidad = null,
+      descartarTodo = false,
+      observacion = '',
+      tipoOrigen = 'lote' // 'lote' | 'sin_lote'
+    } = payload || {};
+
+    const obsClean = String(observacion || '').trim();
+    if (obsClean.length < 3) {
+      const error = new Error('Debes ingresar una observación o motivo válido para descartar el stock (mínimo 3 caracteres).');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const { roundQty, getLoteDisponible } = require('../../infrastructure/utils/stockFefoUtils');
+    const TrazabilidadService = require('./trazabilidadService');
+    const sequelize = database.sequelize;
+    const EPSILON = 1e-4;
+
+    const result = await sequelize.transaction(async (t) => {
+      const insumo = await Insumo.findByPk(insumoId, { transaction: t, lock: t.LOCK.UPDATE });
+      if (!insumo || Number(insumo.eliminado) === 1) {
+        const error = new Error('Insumo no encontrado');
+        error.statusCode = 404;
+        throw error;
+      }
+
+      const allLotes = await LoteInsumo.findAll({
+        where: { idInsumo: insumoId },
+        order: [['idLote', 'ASC']],
+        transaction: t,
+        lock: t.LOCK.UPDATE
+      });
+
+      const isSinFechaLote = (l) => {
+        const hasDate = l.fechaVencimiento !== null && l.fechaVencimiento !== undefined && String(l.fechaVencimiento).trim() !== '';
+        const est = String(l.estado || '').toUpperCase().trim();
+        return !hasDate && est !== 'VENCIDO' && est !== 'AGOTADO' && getLoteDisponible(l) > EPSILON;
+      };
+
+      const lotesSinFecha = allLotes.filter(isSinFechaLote);
+      const totalTrackedLots = roundQty(
+        allLotes.reduce((acc, l) => {
+          const est = String(l.estado || '').toUpperCase().trim();
+          return est === 'AGOTADO' ? acc : acc + getLoteDisponible(l);
+        }, 0)
+      );
+      const stockAnterior = Math.max(0, roundQty(insumo.stock || 0));
+      const untrackedStock = Math.max(0, roundQty(stockAnterior - totalTrackedLots));
+
+      let cantidadDescontada = 0;
+      const detallesDescarte = [];
+
+      if (descartarTodo) {
+        for (const lote of lotesSinFecha) {
+          const disp = getLoteDisponible(lote);
+          if (disp <= EPSILON) continue;
+          await lote.update({ cantidadDisponible: 0, estado: 'AGOTADO' }, { transaction: t });
+          cantidadDescontada = roundQty(cantidadDescontada + disp);
+          detallesDescarte.push(`${lote.numeroLote || `Lote #${lote.idLote}`} (${disp})`);
+        }
+        if (untrackedStock > EPSILON) {
+          cantidadDescontada = roundQty(cantidadDescontada + untrackedStock);
+          detallesDescarte.push(`Stock sin lote asignado (${untrackedStock})`);
+        }
+        if (cantidadDescontada <= EPSILON) {
+          const error = new Error('No hay stock ni lotes sin fecha de caducidad disponibles para descartar.');
+          error.statusCode = 400;
+          throw error;
+        }
+      } else if (tipoOrigen === 'sin_lote') {
+        const cantNum = roundQty(parseFloat(cantidad));
+        if (!Number.isFinite(cantNum) || cantNum <= EPSILON) {
+          const error = new Error('La cantidad a descartar debe ser mayor a 0.');
+          error.statusCode = 400;
+          throw error;
+        }
+        if (cantNum > untrackedStock + EPSILON) {
+          const error = new Error(`La cantidad a descartar (${cantNum}) supera el stock sin lote disponible (${untrackedStock}).`);
+          error.statusCode = 400;
+          throw error;
+        }
+        cantidadDescontada = Math.min(cantNum, untrackedStock);
+        detallesDescarte.push(`Stock sin lote asignado (${cantidadDescontada})`);
+      } else {
+        const loteIdNum = parseInt(idLote, 10);
+        if (!loteIdNum || isNaN(loteIdNum)) {
+          const error = new Error('ID de lote no válido.');
+          error.statusCode = 400;
+          throw error;
+        }
+        const lote = allLotes.find((l) => Number(l.idLote) === loteIdNum);
+        if (!lote) {
+          const error = new Error('Lote no encontrado para este insumo.');
+          error.statusCode = 404;
+          throw error;
+        }
+        const hasDate = lote.fechaVencimiento !== null && lote.fechaVencimiento !== undefined && String(lote.fechaVencimiento).trim() !== '';
+        if (hasDate) {
+          const error = new Error('Este lote tiene fecha de vencimiento asignada y no corresponde a descarte sin fecha.');
+          error.statusCode = 400;
+          throw error;
+        }
+        const disp = getLoteDisponible(lote);
+        if (disp <= EPSILON) {
+          const error = new Error('El lote seleccionado ya no tiene cantidad disponible.');
+          error.statusCode = 400;
+          throw error;
+        }
+
+        const cantSolicitada = cantidad !== null && cantidad !== undefined && cantidad !== ''
+          ? roundQty(parseFloat(cantidad))
+          : disp;
+
+        if (!Number.isFinite(cantSolicitada) || cantSolicitada <= EPSILON) {
+          const error = new Error('La cantidad a descartar debe ser mayor a 0.');
+          error.statusCode = 400;
+          throw error;
+        }
+        if (cantSolicitada > disp + EPSILON) {
+          const error = new Error(`La cantidad a descartar (${cantSolicitada}) supera lo disponible en el lote (${disp}).`);
+          error.statusCode = 400;
+          throw error;
+        }
+
+        const take = Math.min(disp, cantSolicitada);
+        const rem = roundQty(Math.max(0, disp - take));
+        const agotado = rem <= 0.0005;
+        await lote.update(
+          {
+            cantidadDisponible: agotado ? 0 : rem,
+            estado: agotado ? 'AGOTADO' : 'ACTIVO'
+          },
+          { transaction: t }
+        );
+        cantidadDescontada = take;
+        detallesDescarte.push(`${lote.numeroLote || `Lote #${lote.idLote}`} (${take})`);
+      }
+
+      const nuevoStock = Math.max(0, roundQty(stockAnterior - cantidadDescontada));
+      await insumo.update({ stock: nuevoStock }, { transaction: t });
+
+      const unidad = insumo.unidadMedida || 'und';
+      const resumenOrigen = detallesDescarte.join(', ');
+      await TrazabilidadService.create(
+        {
+          tipo: 'Descarte sin fecha',
+          entidadNombre: insumo.nombre,
+          idInsumo: insumo.idInsumo,
+          tipoMovimiento: 'Salida',
+          cantidad: cantidadDescontada,
+          motivo: obsClean,
+          detalle: `Descarte de stock sin fecha de caducidad (${resumenOrigen}) en "${insumo.nombre}": -${cantidadDescontada} ${unidad} (Stock: ${stockAnterior} -> ${nuevoStock}). Observación: ${obsClean}`,
+          usuarioId: options.usuarioId || null,
+          skipStockUpdate: true
+        },
+        { transaction: t }
+      );
+
+      return {
+        cantidadDescontada,
+        stockAnterior,
+        nuevoStock,
+        observacion: obsClean,
+        resumenOrigen
+      };
+    });
+
+    const insumoActualizado = await this.getById(insumoId);
+    return {
+      message: `Se descartaron ${result.cantidadDescontada} ${insumoActualizado.unidadMedida || 'und'} sin fecha de caducidad y se registró en trazabilidad.`,
+      ...result,
+      insumo: insumoActualizado
+    };
   }
 }
 

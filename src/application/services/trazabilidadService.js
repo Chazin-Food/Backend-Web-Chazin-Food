@@ -43,6 +43,8 @@ class TrazabilidadService {
 
       if (t.includes('eliminado permanente') || t.includes('harddelete') || t.includes('definitivo')) {
         tipoLabel = 'Eliminado permanente';
+      } else if (t.includes('descart')) {
+        tipoLabel = 'Descarte de Stock';
       } else if (t.includes('elimin') || t.includes('papelera') || t === 'inactivar') {
         tipoLabel = 'Eliminado';
       } else if (t.includes('edit') || t.includes('modif') || t.includes('actualiz')) {
@@ -67,7 +69,7 @@ class TrazabilidadService {
       if (!finalMovimiento) {
         if (isCancelCompra) finalMovimiento = 'Salida';
         else if (tipoLabel === 'Reabastecimiento') finalMovimiento = 'Entrada';
-        else if (tipoLabel === 'Consumo por Venta') finalMovimiento = 'Salida';
+        else if (tipoLabel === 'Consumo por Venta' || tipoLabel === 'Descarte de Stock') finalMovimiento = 'Salida';
       }
 
       return {

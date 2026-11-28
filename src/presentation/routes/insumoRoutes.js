@@ -12,6 +12,7 @@ const {
   hardDeleteInsumo,
   deleteLoteVencido,
   deleteLotesVencidos,
+  discardLotesSinFecha,
 } = require('../controllers/insumoController');
 const { protect, requirePrivilege } = require('../../infrastructure/middlewares/authMiddleware');
 const { cacheResponse } = require('../../infrastructure/utils/apiCache');
@@ -44,5 +45,6 @@ router.delete('/:id/fisico', requirePrivilege('Insumos', 'Eliminar'), hardDelete
 router.delete('/:id/permanent', requirePrivilege('Insumos', 'Eliminar'), hardDeleteInsumo);
 router.delete('/:id/lotes-vencidos', requirePrivilege(['Insumos', 'Gestión de Compras'], 'Eliminar'), deleteLotesVencidos);
 router.delete('/:id/lotes/:idLote', requirePrivilege(['Insumos', 'Gestión de Compras'], 'Eliminar'), deleteLoteVencido);
+router.post('/:id/lotes-sin-fecha/descartar', requirePrivilege(['Insumos', 'Gestión de Compras'], 'Eliminar'), discardLotesSinFecha);
 
 module.exports = router;

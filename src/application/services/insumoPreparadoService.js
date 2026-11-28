@@ -154,7 +154,10 @@ class InsumoPreparadoService {
         const pUnit = parseFloat(d.precioUnitario !== undefined && d.precioUnitario !== null && d.precioUnitario > 0
           ? d.precioUnitario
           : (d.insumo?.precioUnitario || 0));
-        const sub = cant * pUnit;
+        const cantConvertida = d.insumo && cant > 0
+          ? convertPrepUnits(cant, d.unidadMedida || d.insumo.unidadMedida, d.insumo.unidadMedida, d.insumo)
+          : cant;
+        const sub = cantConvertida * pUnit;
         calcCosto += sub;
 
         if (d.insumo && cant > 0) {
@@ -168,7 +171,6 @@ class InsumoPreparadoService {
           } else if (!breakdown.controlarStock) {
             hasUnlimitedOnly = true;
           } else {
-            const cantConvertida = convertPrepUnits(cant, d.unidadMedida || d.insumo.unidadMedida, d.insumo.unidadMedida, d.insumo);
             if (cantConvertida > 0) {
               minPorciones = Math.min(minPorciones, Math.floor(breakdown.stockVigente / cantConvertida));
             }
@@ -308,7 +310,10 @@ class InsumoPreparadoService {
       const pUnit = parseFloat(d.precioUnitario !== undefined && d.precioUnitario !== null && d.precioUnitario > 0
         ? d.precioUnitario
         : (d.insumo?.precioUnitario || 0));
-      const sub = cant * pUnit;
+      const cantConvertida = d.insumo && cant > 0
+        ? convertPrepUnits(cant, d.unidadMedida || d.insumo.unidadMedida, d.insumo.unidadMedida, d.insumo)
+        : cant;
+      const sub = cantConvertida * pUnit;
       calcCosto += sub;
 
       if (d.insumo && cant > 0) {
@@ -322,7 +327,6 @@ class InsumoPreparadoService {
         } else if (!breakdown.controlarStock) {
           hasUnlimitedOnly = true;
         } else {
-          const cantConvertida = convertPrepUnits(cant, d.unidadMedida || d.insumo.unidadMedida, d.insumo.unidadMedida, d.insumo);
           if (cantConvertida > 0) {
             minPorciones = Math.min(minPorciones, Math.floor(breakdown.stockVigente / cantConvertida));
           }
@@ -537,10 +541,10 @@ class InsumoPreparadoService {
         };
       });
 
-      if (costoTotal > 0) {
-        p.costoTotal = costoTotal;
-      } else if (inputCosto && parseFloat(inputCosto) > 0) {
+      if (inputCosto !== undefined && inputCosto !== null && inputCosto !== '' && parseFloat(inputCosto) >= 0) {
         p.costoTotal = parseFloat(inputCosto);
+      } else if (costoTotal > 0) {
+        p.costoTotal = costoTotal;
       }
 
       await DetalleInsumoPreparadoInsumo.destroy({ where: { idPreparado: id } });

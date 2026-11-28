@@ -2761,7 +2761,7 @@ class VentaService {
                         const insumo = await Insumo.findByPk(det.idInsumo);
                         if (insumo && !isInsumoNoStockControl(insumo)) {
                           const insumoUnit = insumo.unidadMedida || recipeUnit;
-                          const cantConvertida = convertUnits(cantPorPlato, recipeUnit, insumoUnit);
+                          const cantConvertida = convertUnits(cantPorPlato, recipeUnit, insumoUnit, insumo);
                           const qtyRest = cantConvertida * childQty;
                           await restoreInsumoFefo(insumo, qtyRest, {
                             lotesConsumidos: consumePoolForRestore(insumo.idInsumo, qtyRest),
@@ -2787,7 +2787,7 @@ class VentaService {
                       continue;
                     }
                     const insumoUnit = insumo.unidadMedida || recipeUnit;
-                    const cantConvertida = convertUnits(cantPorPlato, recipeUnit, insumoUnit);
+                    const cantConvertida = convertUnits(cantPorPlato, recipeUnit, insumoUnit, insumo);
                     const totalARestaurar = cantConvertida * itemQty;
                     await restoreInsumoFefo(insumo, totalARestaurar, {
                       lotesConsumidos: consumePoolForRestore(insumo.idInsumo, totalARestaurar),

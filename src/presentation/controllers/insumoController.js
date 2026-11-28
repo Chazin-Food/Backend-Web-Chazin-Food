@@ -123,6 +123,17 @@ const deleteLotesVencidos = async (req, res, next) => {
   }
 };
 
+const discardLotesSinFecha = async (req, res, next) => {
+  try {
+    const usuarioId = req.user ? (req.user.idUsuario || req.user.id) : (req.body?.usuarioId || null);
+    const result = await InsumoService.discardLotesSinFecha(req.params.id, req.body || {}, { usuarioId });
+    res.json(result);
+  } catch (error) {
+    if (error.statusCode) res.status(error.statusCode);
+    next(error);
+  }
+};
+
 module.exports = {
   getInsumos,
   checkVencimientos,
@@ -135,4 +146,5 @@ module.exports = {
   hardDeleteInsumo,
   deleteLoteVencido,
   deleteLotesVencidos,
+  discardLotesSinFecha,
 };
