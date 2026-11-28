@@ -260,6 +260,87 @@ class WompiService {
   }
 
   /**
+   * Crea una intención de pago Wompi exclusiva para el saldo adicional pendiente generado
+   * al añadir productos a un pedido ya pagado antes de pasar a producción.
+   */
+  static async crearIntencionPagoAdicional(ventaId, user) {
+    const userId = user?.idUsuario || user?.id || user?._id;
+    if (!userId) {
+      const err = new Error('Usuario no autenticado para iniciar el pago adicional.');
+      err.statusCode = 401;
+      throw err;
+    }
+
+    const venta = await Venta.findByPk(ventaId);
+    if (!venta) {
+      const err = new Error('Pedido no encontrado.');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const canManageAll = userHasPrivilege(user, ['Gestión de Ventas', 'Punto de Venta'], 'Ver');
+    if (!canManageAll) {
+      const cliente = await Cliente.findOne({ where: { idUsuario: userId } });
+      const belongsByClient = cliente && Number(venta.idCliente) === Number(cliente.idCliente);
+      const belongsByUser = Number(venta.idUsuario) === Number(userId);
+      if (!belongsByClient && !belongsByUser) {
+        const err = new Error('No tienes permiso para pagar saldo adicional de este pedido.');
+        err.statusCode = 403;
+        throw err;
+      }
+    }
+
+    if (String(venta.estadoEntrega || '').toUpperCase() === 'CANCELADO') {
+      const err = new Error('Este pedido se encuentra cancelado y no admite pagos adicionales.');
+      err.statusCode = 409;
+      throw err;
+    }
+
+    let obsObj = {};
+    try {
+      obsObj = typeof venta.observaciones === 'string' && venta.observaciones.startsWith('{')
+        ? JSON.parse(venta.observaciones)
+        : {};
+    } catch (_) {
+      obsObj = {};
+    }
+
+    const saldoPendiente = Math.round(Number(obsObj.saldoPendienteAdicional || 0));
+    if (!(saldoPendiente > 0)) {
+      const err = new Error('Este pedido no tiene saldo adicional pendiente por pagar.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const timestamp = Date.now();
+    const randomSuffix = crypto.randomInt(1000, 9999);
+    const referencia = `CHAZIN-ADD-${venta.idVenta}-${timestamp}-${randomSuffix}`;
+    const moneda = 'COP';
+    const montoEnCentavos = Math.round(saldoPendiente * 100);
+    const firma = this.generarFirmaIntegridad(referencia, montoEnCentavos, moneda);
+
+    obsObj.wompiAdicionalReference = referencia;
+    obsObj.wompiAdicionalMontoEnCentavos = montoEnCentavos;
+    obsObj.wompiAdicionalStatus = 'PENDING';
+    obsObj.wompiAdicionalFechaIntencion = new Date().toISOString();
+
+    await venta.update({ observaciones: JSON.stringify(obsObj) });
+    invalidateNamespaces(['ventas', 'dashboard']);
+
+    return {
+      success: true,
+      esPagoAdicional: true,
+      referencia,
+      montoEnCentavos,
+      moneda,
+      firma,
+      publicKey: process.env.WOMPI_PUBLIC_KEY,
+      ventaId: venta.idVenta,
+      numeroVenta: obsObj.codigoPedido || `VEN-${String(venta.idVenta).padStart(4, '0')}`
+    };
+  }
+
+  /**
    * Consulta el estado de una transacción en la API oficial de Wompi con validación estricta
    * de formato de ID, verificación de pertenencia y conciliación estricta de montos.
    */
@@ -324,10 +405,21 @@ class WompiService {
         })
       : [];
 
+    let esPagoAdicional = false;
     const ventaEncontrada = candidatas.find((v) => {
       try {
         const parsed = JSON.parse(v.observaciones || '{}');
-        return String(parsed.wompiReference || '') === referencia;
+        if (String(parsed.wompiReference || '') === referencia) {
+          return true;
+        }
+        const matchAddRef = String(parsed.wompiAdicionalReference || '') === referencia;
+        const matchHistAdd = Array.isArray(parsed.pagosAdicionales) &&
+          parsed.pagosAdicionales.some((pa) => String(pa.referencia || '') === referencia);
+        if (matchAddRef || matchHistAdd) {
+          esPagoAdicional = true;
+          return true;
+        }
+        return false;
       } catch (_) {
         return false;
       }
@@ -355,6 +447,78 @@ class WompiService {
         obsObj = JSON.parse(ventaEncontrada.observaciones || '{}');
       } catch (e) {
         obsObj = {};
+      }
+
+      if (esPagoAdicional) {
+        const saldoPendienteActual = Math.round(Number(obsObj.saldoPendienteAdicional || 0));
+        const montoEsperadoAdic = Number(obsObj.wompiAdicionalMontoEnCentavos || saldoPendienteActual * 100);
+        const montoPagadoAdic = Number(tx.amount_in_cents || 0);
+        const alreadyRecorded = Array.isArray(obsObj.pagosAdicionales) &&
+          obsObj.pagosAdicionales.some((pa) => String(pa.txId || '') === String(tx.id));
+        const montoCoincideAdic = alreadyRecorded || (
+          montoPagadoAdic > 0 && montoEsperadoAdic > 0 && Math.abs(montoPagadoAdic - montoEsperadoAdic) <= 100
+        );
+
+        obsObj.wompiAdicionalTransactionId = tx.id;
+        obsObj.wompiAdicionalStatus = estadoWompi;
+
+        const yaCancelada = String(ventaEncontrada.estadoEntrega || '').toUpperCase() === 'CANCELADO';
+        if (estadoWompi === 'APPROVED' && montoCoincideAdic && !yaCancelada) {
+          if (!alreadyRecorded) {
+            const pagadoCOP = Math.round(montoPagadoAdic / 100);
+            obsObj.saldoPendienteAdicional = Math.max(0, saldoPendienteActual - pagadoCOP);
+            if (!Array.isArray(obsObj.pagosAdicionales)) obsObj.pagosAdicionales = [];
+            const horaAhora = formatColombiaTime12(new Date());
+            const fechaAhora = new Date().toISOString();
+            obsObj.pagosAdicionales.push({
+              txId: tx.id,
+              referencia,
+              monto: pagadoCOP,
+              metodo: 'Wompi',
+              metodoDetalle: metodoPagoDetalle || metodoPagoTipoRaw || 'Wompi',
+              fecha: fechaAhora,
+              hora: horaAhora
+            });
+            if (!Array.isArray(obsObj.historialEstados)) obsObj.historialEstados = [];
+            obsObj.historialEstados.push({
+              estado: 'PAGO_ADICIONAL_APROBADO',
+              hora: horaAhora,
+              fecha: fechaAhora,
+              monto: pagadoCOP
+            });
+            obsObj.wompiAdicionalReference = null;
+            obsObj.wompiAdicionalMontoEnCentavos = 0;
+            obsObj.estadoPago = 'Pagado';
+            obsObj.estadoAprobacion = 'APROBADO';
+          }
+          await ventaEncontrada.update({
+            estadoAprobacion: 'APROBADO',
+            observaciones: JSON.stringify(obsObj)
+          });
+          invalidateNamespaces(['ventas', 'productos', 'insumos', 'dashboard', 'produccion']);
+        } else {
+          // Si un pago adicional es rechazado o pendiente, NO cancelar el pedido principal ya pagado
+          if (estadoWompi === 'APPROVED' && !montoCoincideAdic) {
+            obsObj.wompiAdicionalAlertaMonto = `Monto adicional pagado (${montoPagadoAdic}) distinto al esperado (${montoEsperadoAdic})`;
+          }
+          await ventaEncontrada.update({ observaciones: JSON.stringify(obsObj) });
+          invalidateNamespaces(['ventas', 'dashboard']);
+        }
+
+        return {
+          success: true,
+          esPagoAdicional: true,
+          estado: estadoWompi,
+          aprobado: estadoWompi === 'APPROVED' && montoCoincideAdic && !yaCancelada,
+          referencia,
+          transaccionId: tx.id,
+          metodoPago: 'Wompi',
+          metodoPagoDetalle: metodoPagoDetalle || null,
+          metodo_pago_detalle: metodoPagoDetalle || null,
+          saldoPendienteAdicional: Number(obsObj.saldoPendienteAdicional || 0),
+          ventaId: ventaEncontrada.idVenta,
+          numeroVenta: obsObj.codigoPedido || `VEN-${String(ventaEncontrada.idVenta).padStart(4, '0')}`
+        };
       }
 
       // Seguridad (AUD-007): exigir ambos montos > 0 para aprobar coincidencia

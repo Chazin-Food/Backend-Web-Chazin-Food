@@ -855,6 +855,7 @@ class VentaService {
       codigoVentaOriginal: obsData.codigoVentaOriginal || null,
       telefono: obsData.telefono || obsData.celular || clienteUser?.telefono || null,
       saldoPendienteAdicional: Number(obsData.saldoPendienteAdicional || 0),
+      pagosAdicionales: Array.isArray(obsData.pagosAdicionales) ? obsData.pagosAdicionales : [],
       historialEdiciones: Array.isArray(obsData.historialEdiciones) ? obsData.historialEdiciones : [],
       estadoCocina: obsData.estadoCocina || null,
       productos,
@@ -3360,6 +3361,83 @@ class VentaService {
   }
 
   /**
+   * Registra en caja/POS o transferencias el pago del saldo pendiente adicional generado
+   * por productos añadidos antes de entrar a producción.
+   */
+  static async registrarPagoAdicional(id, data = {}, requestUser = null) {
+    const v = await Venta.findByPk(id);
+    if (!v) {
+      const error = new Error('Venta no encontrada');
+      error.statusCode = 404;
+      throw error;
+    }
+    if (String(v.estadoEntrega || '').toUpperCase() === 'CANCELADO') {
+      const error = new Error('No se puede registrar un pago adicional sobre una venta cancelada.');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    let obsData = {};
+    try {
+      obsData = typeof v.observaciones === 'string' && v.observaciones.startsWith('{')
+        ? JSON.parse(v.observaciones)
+        : { nota: v.observaciones || '' };
+    } catch (_) {
+      obsData = { nota: v.observaciones || '' };
+    }
+
+    const saldoActual = Math.round(Number(obsData.saldoPendienteAdicional || 0));
+    if (!(saldoActual > 0)) {
+      const error = new Error('Esta venta no tiene saldo adicional pendiente por cobrar.');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const montoSolicitado = data.monto !== undefined && data.monto !== null
+      ? Math.round(Number(data.monto))
+      : saldoActual;
+    if (!Number.isFinite(montoSolicitado) || montoSolicitado <= 0) {
+      const error = new Error('El monto del pago adicional debe ser mayor a cero.');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const montoAplicado = Math.min(saldoActual, montoSolicitado);
+    const ahora = new Date();
+    const horaActual = formatColombiaTime(ahora);
+    const metodoPago = String(data.metodoPago || data.metodo || 'Efectivo').trim() || 'Efectivo';
+
+    obsData.saldoPendienteAdicional = Math.max(0, saldoActual - montoAplicado);
+    if (!Array.isArray(obsData.pagosAdicionales)) obsData.pagosAdicionales = [];
+    obsData.pagosAdicionales.push({
+      monto: montoAplicado,
+      metodo: metodoPago,
+      referencia: data.referencia || null,
+      fecha: ahora.toISOString(),
+      hora: horaActual,
+      usuario: requestUser
+        ? `${requestUser.nombre || ''} ${requestUser.apellidos || ''}`.trim() || requestUser.email || 'Caja'
+        : 'Caja'
+    });
+    if (!Array.isArray(obsData.historialEstados)) obsData.historialEstados = [];
+    obsData.historialEstados.push({
+      estado: 'PAGO_ADICIONAL_REGISTRADO',
+      hora: horaActual,
+      fecha: ahora.toISOString(),
+      monto: montoAplicado
+    });
+    obsData.estadoPago = 'Pagado';
+    obsData.estadoAprobacion = 'APROBADO';
+
+    v.estadoAprobacion = 'APROBADO';
+    v.observaciones = JSON.stringify(obsData);
+    await v.save();
+
+    invalidateNamespaces(['ventas', 'dashboard', 'produccion']);
+    return this.getById(v.idVenta);
+  }
+
+  /**
    * Cancela automáticamente intenciones de pago Wompi abandonadas (> maxAgeMinutes)
    * que permanecieron en estado PENDIENTE, liberando el inventario reservado (AUD-020).
    */
@@ -4161,7 +4239,9 @@ class VentaService {
       // Si el pedido ya estaba pagado (ej. Wompi/POS), registrar saldo pendiente adicional por los ítems agregados
       const wasAlreadyPaid =
         String(obsObj.estadoPago || '').toLowerCase() === 'pagado' ||
-        Boolean(obsObj.wompiTransactionId);
+        Boolean(obsObj.wompiTransactionId) ||
+        String(lockedVenta.estadoAprobacion || '').toUpperCase() === 'APROBADO' ||
+        String(obsObj.estadoAprobacion || '').toUpperCase() === 'APROBADO';
       if (wasAlreadyPaid && addedNetTotal > 0) {
         obsObj.saldoPendienteAdicional = Number(obsObj.saldoPendienteAdicional || 0) + addedNetTotal;
       }

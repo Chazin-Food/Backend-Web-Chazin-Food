@@ -10,7 +10,8 @@ const {
   cancelarVenta,
   aprobarPagoVenta,
   confirmarEntregaCliente,
-  agregarProductosVenta
+  agregarProductosVenta,
+  registrarPagoAdicionalVenta
 } = require('../controllers/ventaController');
 const { protect, requirePrivilege, userHasPrivilege } = require('../../infrastructure/middlewares/authMiddleware');
 const { cacheResponse } = require('../../infrastructure/utils/apiCache');
@@ -46,5 +47,6 @@ router.put('/:id/tiempo-entrega', protect, requirePrivilege(['Gestión de Ventas
 router.put('/:id/cancelar', protect, cancelarVenta);
 router.put('/:id/confirmar-entrega', protect, confirmarEntregaCliente);
 router.post('/:id/productos', protect, agregarProductosVenta);
+router.post('/:id/pago-adicional', protect, requirePrivilege(['Gestión de Ventas', 'Punto de Venta'], 'Editar'), registrarPagoAdicionalVenta);
 
 module.exports = router;

@@ -227,6 +227,19 @@ const agregarProductosVenta = async (req, res, next) => {
   }
 };
 
+const registrarPagoAdicionalVenta = async (req, res, next) => {
+  try {
+    const venta = await VentaService.registrarPagoAdicional(req.params.id, req.body, req.user);
+    res.json({
+      message: 'Pago adicional registrado correctamente.',
+      venta
+    });
+  } catch (error) {
+    if (error.statusCode) res.status(error.statusCode);
+    next(error);
+  }
+};
+
 module.exports = {
   getVentas,
   getVentasStats,
@@ -237,5 +250,6 @@ module.exports = {
   cancelarVenta,
   aprobarPagoVenta,
   confirmarEntregaCliente,
-  agregarProductosVenta
+  agregarProductosVenta,
+  registrarPagoAdicionalVenta
 };

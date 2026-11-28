@@ -25,6 +25,21 @@ const crearIntencionPago = async (req, res, next) => {
   }
 };
 
+const crearIntencionPagoAdicional = async (req, res, next) => {
+  try {
+    const user = req.user;
+    const currentUserId = user?.idUsuario || user?.id || user?._id || null;
+    if (!currentUserId) {
+      return res.status(401).json({ message: 'Debes iniciar sesión para realizar un pago adicional.' });
+    }
+    const resultado = await WompiService.crearIntencionPagoAdicional(req.params.id, user);
+    res.status(201).json(resultado);
+  } catch (error) {
+    if (error.statusCode) res.status(error.statusCode);
+    next(error);
+  }
+};
+
 const verificarTransaccion = async (req, res, next) => {
   try {
     const { idTransaccion } = req.params;
@@ -56,6 +71,7 @@ const handleWebhook = async (req, res, next) => {
 
 module.exports = {
   crearIntencionPago,
+  crearIntencionPagoAdicional,
   verificarTransaccion,
   handleWebhook,
 };

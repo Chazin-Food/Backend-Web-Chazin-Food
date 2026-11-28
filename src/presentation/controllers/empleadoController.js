@@ -2,12 +2,9 @@ const { Empleado, User, Role } = require('../../persistence/models');
 const { Op } = require('sequelize');
 const { getColombiaDateISO, extractDateOnlyISO } = require('../../infrastructure/utils/colombiaDateUtils');
 const { isValidEmailStrict } = require('../../infrastructure/utils/validationUtils');
-
-const normalizeTipoContrato = (val) =>
-  String(val || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-
-const isTerminoIndefinido = (val) => normalizeTipoContrato(val) === 'termino indefinido';
-const isTerminoFijo = (val) => normalizeTipoContrato(val) === 'termino fijo';
+const {
+  validateEmpleadoContractDates
+} = require('../../infrastructure/utils/empleadoDateValidation');
 
 /**
  * Normaliza cualquier formato de estado a 'Activo', 'Inactivo' o 'Incapacitado'
@@ -175,22 +172,19 @@ const createEmpleado = async (req, res, next) => {
 
     const todayStr = getColombiaDateISO();
     const tipoContratoFinal = (tipoContrato || 'Término Fijo').trim();
-    const fInicio = extractDateOnlyISO(fechaInicio || fechaContratacion) || todayStr;
-    const fFin = isTerminoIndefinido(tipoContratoFinal)
-      ? null
-      : (fechaFin ? extractDateOnlyISO(fechaFin) : null);
+    const dateValidation = validateEmpleadoContractDates({
+      tipoContrato: tipoContratoFinal,
+      fechaInicio: fechaInicio || fechaContratacion || todayStr,
+      fechaFin,
+      isEditing: false,
+      todayISO: todayStr
+    });
 
-    if (isTerminoFijo(tipoContratoFinal) && !fFin) {
-      return res.status(400).json({
-        message: 'La fecha de finalización es obligatoria para contratos a Término Fijo'
-      });
+    if (!dateValidation.isValid) {
+      return res.status(400).json({ message: dateValidation.error });
     }
 
-    if (fFin && fInicio && fFin <= fInicio) {
-      return res.status(400).json({
-        message: 'La fecha de finalización debe ser posterior a la fecha de inicio de contratación'
-      });
-    }
+    const { fInicio, fFin } = dateValidation;
 
     // Validar que el número de documento sea único
     const existe = await Empleado.findOne({
@@ -299,22 +293,20 @@ const updateEmpleado = async (req, res, next) => {
 
     const tipoContratoFinal = (tipoContrato !== undefined ? tipoContrato : empleado.tipoContrato || 'Término Fijo').trim();
     const rawInicio = fechaInicio !== undefined ? fechaInicio : (fechaContratacion !== undefined ? fechaContratacion : empleado.fechaInicio || empleado.fechaContratacion);
-    const fInicio = extractDateOnlyISO(rawInicio);
-    const fFin = isTerminoIndefinido(tipoContratoFinal)
-      ? null
-      : (fechaFin !== undefined ? (fechaFin ? extractDateOnlyISO(fechaFin) : null) : extractDateOnlyISO(empleado.fechaFin));
+    const rawFin = fechaFin !== undefined ? fechaFin : empleado.fechaFin;
+    const dateValidation = validateEmpleadoContractDates({
+      tipoContrato: tipoContratoFinal,
+      fechaInicio: rawInicio,
+      fechaFin: rawFin,
+      isEditing: true,
+      existingFechaInicio: empleado.fechaInicio || empleado.fechaContratacion
+    });
 
-    if (isTerminoFijo(tipoContratoFinal) && !fFin) {
-      return res.status(400).json({
-        message: 'La fecha de finalización es obligatoria para contratos a Término Fijo'
-      });
+    if (!dateValidation.isValid) {
+      return res.status(400).json({ message: dateValidation.error });
     }
 
-    if (fFin && fInicio && fFin <= fInicio) {
-      return res.status(400).json({
-        message: 'La fecha de finalización debe ser posterior a la fecha de inicio de contratación'
-      });
-    }
+    const { fInicio, fFin } = dateValidation;
 
     let estadoFinal = estado !== undefined ? normalizeEstadoValue(estado) : empleado.estado;
     const todayStr = getColombiaDateISO();

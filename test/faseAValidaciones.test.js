@@ -252,6 +252,124 @@ test('empleadoController aplica reglas de fechas para Término Indefinido y Tér
     assert.equal(res.statusCode, 200);
     assert.equal(updatedPayload.fechaFin, null);
   }
+
+  // 5. Contrato Aprendizaje SENA exige fechaFin y límite máximo 2 años
+  {
+    const resMissing = createMockRes();
+    await empleadoController.createEmpleado(
+      {
+        body: {
+          nombre: 'Mateo',
+          apellidos: 'Sena',
+          numeroDocumento: '10203050',
+          rol: 'Auxiliar de Cocina',
+          tipoContrato: 'Aprendizaje SENA',
+          fechaInicio: '2026-05-01',
+          fechaFin: ''
+        }
+      },
+      resMissing,
+      (e) => { throw e; }
+    );
+    assert.equal(resMissing.statusCode, 400);
+    assert.match(resMissing.body.message, /Aprendizaje SENA/i);
+
+    const resOver = createMockRes();
+    await empleadoController.createEmpleado(
+      {
+        body: {
+          nombre: 'Mateo',
+          apellidos: 'Sena',
+          numeroDocumento: '10203051',
+          rol: 'Auxiliar de Cocina',
+          tipoContrato: 'Aprendizaje SENA',
+          fechaInicio: '2026-05-01',
+          fechaFin: '2029-05-01'
+        }
+      },
+      resOver,
+      (e) => { throw e; }
+    );
+    assert.equal(resOver.statusCode, 400);
+    assert.match(resOver.body.message, /no puede superar 2 años/i);
+  }
+
+  // 6. Prestación de Servicios exige fechaFin y Término Fijo / Prestación máx 3 años
+  {
+    const resPres = createMockRes();
+    await empleadoController.createEmpleado(
+      {
+        body: {
+          nombre: 'Andrea',
+          apellidos: 'Vega',
+          numeroDocumento: '10203052',
+          rol: 'Domiciliario',
+          tipoContrato: 'Prestación de Servicios',
+          fechaInicio: '2026-05-01'
+        }
+      },
+      resPres,
+      (e) => { throw e; }
+    );
+    assert.equal(resPres.statusCode, 400);
+    assert.match(resPres.body.message, /Prestación de Servicios/i);
+
+    const resObraOk = createMockRes();
+    await empleadoController.createEmpleado(
+      {
+        body: {
+          nombre: 'Luis',
+          apellidos: 'Obra',
+          numeroDocumento: '10203053',
+          rol: 'Cocinero',
+          tipoContrato: 'Por Obra o Labor',
+          fechaInicio: '2026-05-01'
+        }
+      },
+      resObraOk,
+      (e) => { throw e; }
+    );
+    assert.equal(resObraOk.statusCode, 201);
+  }
+
+  // 7. fechaInicio fuera de rango (anterior a 2015-01-01 o > 30 días en el futuro) se rechaza
+  {
+    const resOld = createMockRes();
+    await empleadoController.createEmpleado(
+      {
+        body: {
+          nombre: 'Pedro',
+          apellidos: 'Antiguo',
+          numeroDocumento: '10203054',
+          rol: 'Cocinero',
+          tipoContrato: 'Término Indefinido',
+          fechaInicio: '2014-12-31'
+        }
+      },
+      resOld,
+      (e) => { throw e; }
+    );
+    assert.equal(resOld.statusCode, 400);
+    assert.match(resOld.body.message, /anterior al 2015-01-01/i);
+
+    const resFuture = createMockRes();
+    await empleadoController.createEmpleado(
+      {
+        body: {
+          nombre: 'Lucía',
+          apellidos: 'Futura',
+          numeroDocumento: '10203055',
+          rol: 'Cocinero',
+          tipoContrato: 'Término Indefinido',
+          fechaInicio: '2099-01-01'
+        }
+      },
+      resFuture,
+      (e) => { throw e; }
+    );
+    assert.equal(resFuture.statusCode, 400);
+    assert.match(resFuture.body.message, /no puede superar 30 días/i);
+  }
 });
 
 test('InsumoService valida stockMinimo, stockMaximo y stock inicial en creación y edición', async (t) => {

@@ -243,7 +243,28 @@ class AdicionService {
   }
 
   static async create(data) {
-    const { idInsumo, nombre, descripcion, imagen, precio, estado } = data;
+    const {
+      idInsumo,
+      nombre,
+      descripcion,
+      imagen,
+      precio,
+      estado,
+      porcionMinimaCantidad,
+      porcionMinimaUnidad
+    } = data;
+
+    const parseOptionalPositive = (val, label) => {
+      if (val === undefined || val === null || val === '') return undefined;
+      const n = parseFloat(val);
+      if (isNaN(n) || n <= 0) {
+        const error = new Error(`${label} debe ser mayor a 0`);
+        error.statusCode = 400;
+        throw error;
+      }
+      return n;
+    };
+    const parsedPorcionCant = parseOptionalPositive(porcionMinimaCantidad, 'La cantidad de porción mínima');
 
     let targetInsumo = null;
     if (idInsumo) {
@@ -266,6 +287,10 @@ class AdicionService {
       }
       if (imagen !== undefined) targetInsumo.imagen = imagen;
       if (descripcion !== undefined) targetInsumo.descripcion = descripcion;
+      if (parsedPorcionCant !== undefined) targetInsumo.porcionMinimaCantidad = parsedPorcionCant;
+      if (porcionMinimaUnidad !== undefined && String(porcionMinimaUnidad).trim()) {
+        targetInsumo.porcionMinimaUnidad = String(porcionMinimaUnidad).trim();
+      }
       if (estado !== undefined) targetInsumo.estado = (estado === 'Activo' || estado === 1 || estado === '1') ? 1 : 0;
       await targetInsumo.save();
     } else {
@@ -289,7 +314,9 @@ class AdicionService {
         precioUnitario: 0,
         stock: 0,
         stockMinimo: 5,
-        unidadMedida: 'und',
+        unidadMedida: porcionMinimaUnidad || 'und',
+        porcionMinimaCantidad: parsedPorcionCant ?? null,
+        porcionMinimaUnidad: porcionMinimaUnidad || null,
         estado: estado === 'Inactivo' || estado === 0 ? 0 : 1
       });
     }
@@ -317,7 +344,16 @@ class AdicionService {
       throw error;
     }
 
-    const { nombre, descripcion, imagen, precio, estado, esAdicion } = data;
+    const {
+      nombre,
+      descripcion,
+      imagen,
+      precio,
+      estado,
+      esAdicion,
+      porcionMinimaCantidad,
+      porcionMinimaUnidad
+    } = data;
 
     if (nombre !== undefined && !String(nombre).trim()) {
       const error = new Error('El nombre del topping / adición no puede estar vacío');
@@ -333,6 +369,23 @@ class AdicionService {
         throw error;
       }
       insumo.precioAdicion = parsedPrecio;
+    }
+
+    if (porcionMinimaCantidad !== undefined) {
+      if (porcionMinimaCantidad === null || porcionMinimaCantidad === '') {
+        insumo.porcionMinimaCantidad = null;
+      } else {
+        const parsedPorcion = parseFloat(porcionMinimaCantidad);
+        if (isNaN(parsedPorcion) || parsedPorcion <= 0) {
+          const error = new Error('La cantidad de porción por adición debe ser mayor a 0');
+          error.statusCode = 400;
+          throw error;
+        }
+        insumo.porcionMinimaCantidad = parsedPorcion;
+      }
+    }
+    if (porcionMinimaUnidad !== undefined) {
+      insumo.porcionMinimaUnidad = porcionMinimaUnidad ? String(porcionMinimaUnidad).trim() : null;
     }
 
     if (imagen !== undefined && insumo.imagen && insumo.imagen !== imagen && insumo.imagen.startsWith('http')) {

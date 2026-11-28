@@ -348,3 +348,161 @@ test('empleadoController valida formato estricto de correo en creación y permit
     models.Empleado.create = origCreate;
   }
 });
+
+test('WompiService y VentaService permiten cobrar y verificar saldoPendienteAdicional sin anular el pedido pagado', async () => {
+  const WompiService = require('../src/application/services/wompiService');
+  const origFindByPk = models.Venta.findByPk;
+  const origFindAll = models.Venta.findAll;
+  const origClienteFindOne = models.Cliente.findOne;
+  const origGetById = VentaService.getById;
+  const origFetch = global.fetch;
+  const origEnvSecret = process.env.WOMPI_INTEGRITY_SECRET;
+  const origEnvPriv = process.env.WOMPI_PRIVATE_KEY;
+
+  process.env.WOMPI_INTEGRITY_SECRET = 'test_integrity_secret';
+  process.env.WOMPI_PRIVATE_KEY = 'prv_test_key';
+
+  try {
+    models.Cliente.findOne = async () => ({ idCliente: 4, idUsuario: 9 });
+    const fakeVenta = {
+      idVenta: 321,
+      idUsuario: 9,
+      idCliente: 4,
+      estadoEntrega: 'PENDIENTE',
+      estadoAprobacion: 'APROBADO',
+      total: 42000,
+      observaciones: JSON.stringify({
+        codigoPedido: 'VEN-0321',
+        estadoPago: 'Pagado',
+        wompiTransactionId: 'tx_orig_1',
+        saldoPendienteAdicional: 12000
+      }),
+      async update(payload) {
+        Object.assign(this, payload);
+        return this;
+      },
+      async save() {
+        return this;
+      }
+    };
+
+    models.Venta.findByPk = async () => fakeVenta;
+    models.Venta.findAll = async () => [fakeVenta];
+
+    // 1. Crear intención de pago adicional
+    const intencion = await WompiService.crearIntencionPagoAdicional(321, { idUsuario: 9, rol: 'Cliente' });
+    assert.equal(intencion.esPagoAdicional, true);
+    assert.equal(intencion.montoEnCentavos, 1200000);
+    assert.match(intencion.referencia, /^CHAZIN-ADD-321-/);
+
+    // 2. Pago adicional RECHAZADO no debe cancelar el pedido principal ya pagado
+    global.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        data: {
+          id: 'tx_add_declined',
+          reference: intencion.referencia,
+          status: 'DECLINED',
+          amount_in_cents: 1200000,
+          payment_method_type: 'CARD'
+        }
+      })
+    });
+    const resDeclined = await WompiService.verificarTransaccion('tx_add_declined', null);
+    assert.equal(resDeclined.esPagoAdicional, true);
+    assert.equal(resDeclined.aprobado, false);
+    assert.equal(fakeVenta.estadoEntrega, 'PENDIENTE');
+    assert.equal(JSON.parse(fakeVenta.observaciones).saldoPendienteAdicional, 12000);
+
+    // 3. Pago adicional APROBADO liquida saldoPendienteAdicional y registra historial
+    global.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        data: {
+          id: 'tx_add_ok',
+          reference: intencion.referencia,
+          status: 'APPROVED',
+          amount_in_cents: 1200000,
+          payment_method_type: 'NEQUI'
+        }
+      })
+    });
+    const resApproved = await WompiService.verificarTransaccion('tx_add_ok', null);
+    assert.equal(resApproved.esPagoAdicional, true);
+    assert.equal(resApproved.aprobado, true);
+    assert.equal(resApproved.saldoPendienteAdicional, 0);
+    const parsedObs = JSON.parse(fakeVenta.observaciones);
+    assert.equal(parsedObs.saldoPendienteAdicional, 0);
+    assert.equal(parsedObs.pagosAdicionales.length, 1);
+    assert.equal(parsedObs.pagosAdicionales[0].monto, 12000);
+
+    // 4. Registro manual de pago adicional en caja/POS
+    fakeVenta.observaciones = JSON.stringify({
+      codigoPedido: 'VEN-0321',
+      estadoPago: 'Pagado',
+      saldoPendienteAdicional: 8500
+    });
+    VentaService.getById = async () => ({
+      idVenta: 321,
+      saldoPendienteAdicional: JSON.parse(fakeVenta.observaciones).saldoPendienteAdicional,
+      pagosAdicionales: JSON.parse(fakeVenta.observaciones).pagosAdicionales
+    });
+    const resManual = await VentaService.registrarPagoAdicional(
+      321,
+      { metodoPago: 'Efectivo' },
+      { nombre: 'Laura', apellidos: 'Cajera' }
+    );
+    assert.equal(resManual.saldoPendienteAdicional, 0);
+    assert.equal(resManual.pagosAdicionales.length, 1);
+    assert.equal(resManual.pagosAdicionales[0].metodo, 'Efectivo');
+  } finally {
+    models.Venta.findByPk = origFindByPk;
+    models.Venta.findAll = origFindAll;
+    models.Cliente.findOne = origClienteFindOne;
+    VentaService.getById = origGetById;
+    global.fetch = origFetch;
+    process.env.WOMPI_INTEGRITY_SECRET = origEnvSecret;
+    process.env.WOMPI_PRIVATE_KEY = origEnvPriv;
+  }
+});
+
+test('validateEmpleadoContractDates aplica límites de inicio y fin según tipo de contrato en Colombia', () => {
+  const { validateEmpleadoContractDates } = require('../src/infrastructure/utils/empleadoDateValidation');
+
+  const indef = validateEmpleadoContractDates({
+    tipoContrato: 'Término Indefinido',
+    fechaInicio: '2026-11-20',
+    fechaFin: '2029-01-01',
+    todayISO: '2026-11-28'
+  });
+  assert.equal(indef.isValid, true);
+  assert.equal(indef.fFin, null);
+
+  const senaOver = validateEmpleadoContractDates({
+    tipoContrato: 'Aprendizaje SENA',
+    fechaInicio: '2026-11-01',
+    fechaFin: '2029-11-01',
+    todayISO: '2026-11-28'
+  });
+  assert.equal(senaOver.isValid, false);
+  assert.match(senaOver.error, /no puede superar 2 años/i);
+
+  const futuro = validateEmpleadoContractDates({
+    tipoContrato: 'Término Fijo',
+    fechaInicio: '2027-02-15',
+    fechaFin: '2027-08-15',
+    todayISO: '2026-11-28'
+  });
+  assert.equal(futuro.isValid, false);
+  assert.match(futuro.error, /30 días/i);
+
+  const seedUnchanged = validateEmpleadoContractDates({
+    tipoContrato: 'Término Fijo',
+    fechaInicio: '2027-01-30',
+    fechaFin: '2028-01-30',
+    isEditing: true,
+    existingFechaInicio: '2027-01-30',
+    todayISO: '2026-11-28'
+  });
+  assert.equal(seedUnchanged.isValid, true);
+});
