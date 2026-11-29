@@ -619,10 +619,17 @@ class InsumoService {
         }
       }
 
-      // Unidad de medida: editable mientras no esté asociado a un insumo preparado, convirtiendo stock
+      // Unidad de medida: bloqueada si está en preparado o tiene lotes activos
       if (unidadMedida !== undefined && String(unidadMedida).trim() !== '' && String(unidadMedida).trim() !== String(insumo.unidadMedida || '').trim()) {
         if (estaEnPreparado && !options.allowFullUpdate) {
           const error = new Error('No se puede cambiar la unidad de medida porque este insumo está asociado a un insumo preparado.');
+          error.statusCode = 400;
+          throw error;
+        }
+        // Bloquear si hay lotes activos para evitar desíncronización stock/lotes
+        const lotesActivos = await LoteInsumo.count({ where: { idInsumo, estado: { [Op.ne]: 'AGOTADO' } }, transaction });
+        if (lotesActivos > 0) {
+          const error = new Error('No se puede cambiar la unidad de medida porque este insumo tiene lotes de compra activos. Descarta o agota todos los lotes primero.');
           error.statusCode = 400;
           throw error;
         }

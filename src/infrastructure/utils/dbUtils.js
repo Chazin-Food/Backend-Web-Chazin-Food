@@ -1607,7 +1607,6 @@ async function ensureChazinBrandProductNames() {
 /**
  * Elimina UNA sola vez (idempotente vía `sistemamigracion`) la variante auto-sembrada
  * "Botella 1.5 Litros" en Agua Cristal (#10) que no fue creada manualmente por el administrador.
- * Si el administrador agrega un tamaño a futuro, recibirá un nuevo idVariante y no será tocado.
  */
 async function cleanupAutoSeededAguaSizeVariant() {
   const MIGRATION_KEY = 'cleanup_agua_15l_seed_v1';
@@ -1658,9 +1657,43 @@ async function cleanupAutoSeededAguaSizeVariant() {
     ).catch(() => {});
     return true;
   } catch (err) {
-    console.warn('[DB Migration] ⚠️ No se pudo limpiar variante auto-sembrada de Agua Cristal:', err.message);
+    console.warn('[DB Migration] No se pudo limpiar variante auto-sembrada de Agua Cristal:', err.message);
     return false;
   }
+}
+
+/**
+ * Drops the FK fichatecnica_ibfk_179 that restricts fichatecnica.idInsumo to insumo.idInsumo.
+ * InsumoPreparado also uses fichatecnica with its own id as idInsumo — that is NOT an insumo row,
+ * so the FK causes a constraint error when saving a preparado ficha. We drop it safely here.
+ */
+async function ensureFichaTecnicaPreparadoFKFix() {
+  try {
+    const sequelize = connectDB.sequelize;
+    const [fks] = await sequelize.query(`
+      SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'fichatecnica'
+        AND CONSTRAINT_TYPE = 'FOREIGN KEY'
+        AND CONSTRAINT_NAME = 'fichatecnica_ibfk_179'
+    `);
+    if (fks.length > 0) {
+      await sequelize.query('ALTER TABLE `fichatecnica` DROP FOREIGN KEY `fichatecnica_ibfk_179`');
+      console.log('[DB Migration] FK fichatecnica_ibfk_179 eliminada — fichas de insumos preparados ya no requieren FK a insumo.');
+    }
+  } catch (err) {
+    console.warn('[DB Migration] No se pudo eliminar FK fichatecnica_ibfk_179:', err.message);
+  }
+}
+
+let _fichaTecnicaPreparadoFKPromise = null;
+async function ensureFichaTecnicaPreparadoFKFixOnce() {
+  if (!_fichaTecnicaPreparadoFKPromise) {
+    _fichaTecnicaPreparadoFKPromise = ensureFichaTecnicaPreparadoFKFix().catch(() => {
+      _fichaTecnicaPreparadoFKPromise = null;
+    });
+  }
+  return _fichaTecnicaPreparadoFKPromise;
 }
 
 module.exports = {
@@ -1700,5 +1733,7 @@ module.exports = {
   ensureInsumoPaqueteSchema,
   ensureInsumoPaqueteSchemaOnce,
   ensureChazinBrandProductNames,
-  cleanupAutoSeededAguaSizeVariant
+  cleanupAutoSeededAguaSizeVariant,
+  ensureFichaTecnicaPreparadoFKFix,
+  ensureFichaTecnicaPreparadoFKFixOnce
 };
