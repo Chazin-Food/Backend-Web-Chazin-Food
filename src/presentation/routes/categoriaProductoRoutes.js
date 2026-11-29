@@ -11,7 +11,7 @@ const cacheCategorias = cacheResponse('categorias', {
 
 router.route('/')
   .get(cacheCategorias, getCategorias)
-  .post(protect, requirePrivilege(['Categoría Productos', 'Productos'], 'Crear'), createCategoria);
+  .post(protect, requirePrivilege('Categoría Productos', 'Crear'), createCategoria);
 
 router.route('/:id')
   .get(cacheCategorias, getCategoriaById)

@@ -158,7 +158,9 @@ const aprobarPagoVenta = async (req, res, next) => {
 
 const cancelarVenta = async (req, res, next) => {
   try {
-    const canManageSales = userHasPrivilege(req.user, 'Gestión de Ventas', 'Editar');
+    const canManageSales =
+      userHasPrivilege(req.user, 'Gestión de Ventas', 'Eliminar') ||
+      userHasPrivilege(req.user, 'Gestión de Ventas', 'Editar');
     if (!canManageSales) {
       // Un usuario autenticado solo puede cancelar sus propios pedidos mientras sigan pendientes
       // (incluye intenciones Wompi no pagadas cerradas antes de confirmar)
@@ -197,9 +199,7 @@ const confirmarEntregaCliente = async (req, res, next) => {
 
 const agregarProductosVenta = async (req, res, next) => {
   try {
-    const canManageSales =
-      userHasPrivilege(req.user, ['Gestión de Ventas', 'Punto de Venta'], 'Editar') ||
-      userHasPrivilege(req.user, ['Gestión de Ventas', 'Punto de Venta'], 'Crear');
+    const canManageSales = userHasPrivilege(req.user, ['Gestión de Ventas', 'Punto de Venta'], 'Editar');
     if (!canManageSales && !isClienteRole(req.user)) {
       return res.status(403).json({ message: 'No tienes permiso para agregar productos a este pedido.' });
     }

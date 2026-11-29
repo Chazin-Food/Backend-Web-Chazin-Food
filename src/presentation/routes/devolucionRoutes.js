@@ -29,18 +29,18 @@ router.get('/elegibilidad/:idVenta', checkVentaElegibilidad);
 router.get('/mis-devoluciones', getMisDevoluciones);
 
 // Estadísticas para tarjetas KPI del módulo administrativo
-router.get('/stats', requirePrivilege(['Devoluciones', 'Gestión de Ventas', 'Ventas', 'Dashboard'], 'Ver'), cacheDevoluciones, getDevolucionesStats);
+router.get('/stats', requirePrivilege(['Devoluciones', 'Dashboard'], 'Ver'), cacheDevoluciones, getDevolucionesStats);
 
 // Listar devoluciones y registrar nueva solicitud
 router.route('/')
-  .get(requirePrivilege(['Devoluciones', 'Gestión de Ventas', 'Ventas'], 'Ver'), cacheDevoluciones, getDevoluciones)
+  .get(requirePrivilege('Devoluciones', 'Ver'), cacheDevoluciones, getDevoluciones)
   .post(createDevolucion);
 
 // Detalle de devolución
 router.route('/:id')
-  .get(requirePrivilege(['Devoluciones', 'Gestión de Ventas', 'Ventas'], 'Ver'), getDevolucionById);
+  .get(requirePrivilege('Devoluciones', 'Ver'), getDevolucionById);
 
 // Gestión y resolución de devolución (Aprobar, Rechazar, Completar)
-router.put('/:id/estado', requirePrivilege(['Devoluciones', 'Gestión de Ventas', 'Ventas'], 'Editar'), updateEstadoDevolucion);
+router.put('/:id/estado', requirePrivilege('Devoluciones', 'Editar'), updateEstadoDevolucion);
 
 module.exports = router;

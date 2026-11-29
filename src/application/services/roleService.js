@@ -77,7 +77,12 @@ class RoleService {
       throw error;
     }
 
-    const cleanPermisos = permisos.filter(Boolean);
+    const cleanPermisos = [...new Set(permisos.map(p => String(p || '').trim()).filter(Boolean))];
+    if (cleanPermisos.length === 0) {
+      const error = new Error('Debes asignar al menos un permiso o privilegio al rol');
+      error.statusCode = 400;
+      throw error;
+    }
 
     const role = await Role.create({
       nombre: cleanNombre,
@@ -144,7 +149,7 @@ class RoleService {
     await role.save();
 
     if (permisos && Array.isArray(permisos)) {
-      const cleanPermisos = permisos.filter(Boolean);
+      const cleanPermisos = [...new Set(permisos.map(p => String(p || '').trim()).filter(Boolean))];
       if (cleanPermisos.length === 0) {
         const error = new Error('El rol debe conservar al menos un permiso asignado');
         error.statusCode = 400;

@@ -257,14 +257,11 @@ function validateAndNormalizeDatosReembolso(rawDatos, resolucionNorm, currentUse
     ? String(datos.bancoOtro).trim()
     : banco;
   const esEfectivoPos = /efectivo|caja/i.test(bancoFinal);
-  const userRolLower = String(currentUser?.rol || currentUser?.rolInfo?.nombre || '').toLowerCase();
+  const { userHasPrivilege } = require('../../infrastructure/middlewares/authMiddleware');
   const esStaff = Boolean(
     currentUser && (
-      Number(currentUser.idRol) === 1 ||
-      Number(currentUser.idRol) === 3 ||
-      userRolLower.includes('admin') ||
-      userRolLower.includes('vendedor') ||
-      userRolLower.includes('cajero')
+      userHasPrivilege(currentUser, 'Devoluciones', 'Crear') ||
+      userHasPrivilege(currentUser, 'Devoluciones', 'Editar')
     )
   );
 
@@ -569,10 +566,10 @@ class DevolucionService {
       };
     }
 
-    // Seguridad (AUD-010): verificar que el solicitante sea el dueño de la venta o staff autorizado en Devoluciones/Ventas
+    // Seguridad (AUD-010): verificar que el solicitante sea el dueño de la venta o staff autorizado en Devoluciones
     if (currentUser) {
       const { userHasPrivilege } = require('../../infrastructure/middlewares/authMiddleware');
-      const canViewAll = userHasPrivilege(currentUser, ['Devoluciones', 'Gestión de Ventas', 'Ventas'], 'Ver');
+      const canViewAll = userHasPrivilege(currentUser, ['Devoluciones'], 'Ver');
       if (!canViewAll) {
         const reqUid = Number(currentUser.idUsuario || currentUser.id || 0);
         const ownCliente = reqUid ? await Cliente.findOne({ where: { idUsuario: reqUid } }) : null;
@@ -664,10 +661,10 @@ class DevolucionService {
       throw new Error(`La venta #${idVenta} no existe.`);
     }
 
-    // Seguridad (AUD-010): verificar que el solicitante sea el dueño de la venta o staff autorizado en Devoluciones/Ventas
+    // Seguridad (AUD-010): verificar que el solicitante sea el dueño de la venta o staff autorizado en Devoluciones
     const { userHasPrivilege } = require('../../infrastructure/middlewares/authMiddleware');
-    const isStaffDev = userHasPrivilege(currentUser, ['Devoluciones', 'Gestión de Ventas', 'Ventas'], 'Crear') ||
-      userHasPrivilege(currentUser, ['Devoluciones', 'Gestión de Ventas', 'Ventas'], 'Editar');
+    const isStaffDev = userHasPrivilege(currentUser, ['Devoluciones'], 'Crear') ||
+      userHasPrivilege(currentUser, ['Devoluciones'], 'Editar');
 
     if (!isStaffDev) {
       const reqUid = Number(currentUser?.idUsuario || currentUser?.id || 0);

@@ -2,14 +2,34 @@ const express = require('express');
 const router = express.Router();
 const upload = require('../../infrastructure/middlewares/uploadMiddleware');
 const { deleteImage } = require('../../infrastructure/services/cloudinaryService');
-const { protect, requirePrivilege } = require('../../infrastructure/middlewares/authMiddleware');
+const { protect, requirePrivilege, userHasPrivilege } = require('../../infrastructure/middlewares/authMiddleware');
 
 router.use(protect);
 
-const uploadWriteModules = ['Productos', 'Insumos', 'Categoría Productos', 'Categoría Insumos', 'Usuarios'];
+const uploadWriteModules = [
+  'Productos',
+  'Insumos',
+  'Categoría Productos',
+  'Categoría Insumos',
+  'Usuarios',
+  'Empleados',
+  'Gestión de Empleados'
+];
 const uploadDeleteModules = ['Productos', 'Insumos', 'Categoría Productos', 'Categoría Insumos'];
 
-router.post('/', requirePrivilege(uploadWriteModules, 'Editar'), upload.single('image'), (req, res) => {
+const requireUploadWrite = (req, res, next) => {
+  if (
+    userHasPrivilege(req.user, uploadWriteModules, 'Crear') ||
+    userHasPrivilege(req.user, uploadWriteModules, 'Editar')
+  ) {
+    return next();
+  }
+  return res.status(403).json({
+    message: 'No tienes privilegios de "Crear" o "Editar" para subir imágenes.'
+  });
+};
+
+router.post('/', requireUploadWrite, upload.single('image'), (req, res) => {
   if (!req.file) {
     return res.status(400).json({ success: false, message: 'No se subió ninguna imagen válida' });
   }

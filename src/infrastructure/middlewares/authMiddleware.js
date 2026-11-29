@@ -124,18 +124,30 @@ const userHasPrivilege = (user, modulos, accion = 'Ver') => {
   }
 
   const permisos = Array.isArray(user.permisos) ? user.permisos : [];
+  const permisosLower = permisos.map((p) => String(p || '').toLowerCase());
 
   const expandedTargets = [...targetModulos];
   if (targetModulos.includes('Gestión de Ventas') && !expandedTargets.includes('Punto de Venta')) {
     expandedTargets.push('Punto de Venta');
   }
+  if (targetModulos.includes('Punto de Venta') && !expandedTargets.includes('Gestión de Ventas')) {
+    expandedTargets.push('Gestión de Ventas');
+  }
+  if (targetModulos.includes('Empleados') && !expandedTargets.includes('Gestión de Empleados')) {
+    expandedTargets.push('Gestión de Empleados');
+  }
+  if (targetModulos.includes('Gestión de Empleados') && !expandedTargets.includes('Empleados')) {
+    expandedTargets.push('Empleados');
+  }
 
   return expandedTargets.some((mod) => {
-    const hasModule = permisos.includes(mod) || permisos.some(p => p.startsWith(`${mod}:`));
-    if (!hasModule) return false;
-    const hasGranular = permisos.some(p => p.startsWith(`${mod}:`));
+    const modLower = String(mod || '').toLowerCase();
+    const prefixLower = `${modLower}:`;
+    const hasGranular = permisosLower.some((p) => p.startsWith(prefixLower));
+    const hasBase = permisosLower.includes(modLower);
+    if (!hasBase && !hasGranular) return false;
     if (!hasGranular) return true;
-    return permisos.includes(`${mod}:${capAccion}`);
+    return permisosLower.includes(`${prefixLower}${capAccion.toLowerCase()}`);
   });
 };
 

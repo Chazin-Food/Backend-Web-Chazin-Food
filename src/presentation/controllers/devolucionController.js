@@ -1,7 +1,7 @@
 const DevolucionService = require('../../application/services/devolucionService');
 const { userHasPrivilege } = require('../../infrastructure/middlewares/authMiddleware');
 
-const STAFF_DEV_MODULES = ['Devoluciones', 'Gestión de Ventas', 'Ventas'];
+const STAFF_DEV_MODULES = ['Devoluciones'];
 
 const getDevoluciones = async (req, res, next) => {
   try {
