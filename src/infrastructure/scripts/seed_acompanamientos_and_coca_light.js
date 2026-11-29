@@ -303,11 +303,11 @@ async function run() {
       console.log(`✓ Ficha técnica creada para Coca-Cola Sin Azúcar (#${fRes})`);
     }
 
-    // 7. Registrar los 9 productos reales de Acompañamientos inspirados en El Corral
+    // 7. Registrar los 9 productos reales de Acompañamientos del catálogo oficial Chazin Food
     console.log('\n--- 7. Registrando los productos reales de Acompañamientos ---');
     const acompanamientosMenu = [
       {
-        nombre: 'Papas Corral Grandes',
+        nombre: 'Papas Chazin Grandes',
         precio: 10500.00,
         descripcion: 'Las papas más crocantes: porción grande (220g) de papas corte tradicional delgadas, doradas a la perfección y sazonadas con sal marina.',
         imagen: imgPapasCorral || 'https://res.cloudinary.com/dckwtknmq/image/upload/v1789007402/ali1k60gryvystywsqj4.jpg',
@@ -322,7 +322,7 @@ async function run() {
         insumosAdicionales: []
       },
       {
-        nombre: 'Papas Corral Medianas',
+        nombre: 'Papas Chazin Medianas',
         precio: 8500.00,
         descripcion: 'Las papas más crocantes: porción mediana (150g) de papas corte tradicional delgadas doradas, para acompañar lo que más te gusta.',
         imagen: imgPapasCorral || 'https://res.cloudinary.com/dckwtknmq/image/upload/v1789007402/ali1k60gryvystywsqj4.jpg',

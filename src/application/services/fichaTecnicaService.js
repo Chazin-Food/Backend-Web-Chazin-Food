@@ -79,7 +79,7 @@ class FichaTecnicaService {
         resolvedPeso = '1.6 kg';
       } else if (prodName.includes('espiral')) {
         resolvedPeso = '200g';
-      } else if (prodName.includes('casco') || prodName.includes('corral')) {
+      } else if (prodName.includes('casco') || prodName.includes('papas chazin') || prodName.includes('corral')) {
         resolvedPeso = prodName.includes('grande') ? '240g' : '160g';
       } else if (prodName.includes('francesa')) {
         resolvedPeso = '150g';
@@ -122,7 +122,7 @@ class FichaTecnicaService {
           resolvedCalorias = prodName.includes('bebida') ? '820 kcal' : '680 kcal';
         } else if (prodName.includes('tocineta') && prodName.includes('papa')) {
           resolvedCalorias = prodName.includes('bebida') ? '830 kcal' : '690 kcal';
-        } else if (prodName.includes('corral') || prodName.includes('casco')) {
+        } else if (prodName.includes('papas chazin') || prodName.includes('corral') || prodName.includes('casco')) {
           resolvedCalorias = prodName.includes('grande') ? '430 kcal' : '300 kcal';
         } else if (prodName.includes('francesa')) {
           resolvedCalorias = '380 kcal';

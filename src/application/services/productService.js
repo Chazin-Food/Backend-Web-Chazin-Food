@@ -18,6 +18,14 @@ function sanitizeProductImageUrl(url) {
   return url;
 }
 
+function sanitizeChazinBrandName(rawName) {
+  if (typeof rawName !== 'string' || !rawName) return rawName || '';
+  return rawName
+    .replace(/\bPapas\s+Corral\b/gi, 'Papas Chazin')
+    .replace(/\bEl\s+Corral\b/gi, 'Chazin Food')
+    .replace(/\bCorral\b/gi, 'Chazin');
+}
+
 function resolveVarianteEstadoValue(v, fallback = 1) {
   if (!v || (v.estado === undefined && v.activo === undefined)) return fallback;
   if (v.activo === false) return 0;
@@ -694,7 +702,7 @@ class ProductService {
               return {
                 id: v.idVariante,
                 idVariante: v.idVariante,
-                nombre: v.nombre,
+                nombre: sanitizeChazinBrandName(v.nombre),
                 descripcion: v.descripcion || '',
                 precio: ProductService.resolveVariantPrice(v.precio, realPrecio),
                 imagen: sanitizeProductImageUrl(typeof v.imagen === 'string' ? v.imagen.trim() : ''),
@@ -779,7 +787,7 @@ class ProductService {
           producto: it.productoComponente ? {
             id: it.productoComponente.idProducto,
             idProducto: it.productoComponente.idProducto,
-            nombre: it.productoComponente.nombre,
+            nombre: sanitizeChazinBrandName(it.productoComponente.nombre),
             precio: parseFloat(it.productoComponente.precio || 0),
             imagen: sanitizeProductImageUrl(it.productoComponente.imagen),
             estado: it.productoComponente.estado
@@ -790,7 +798,7 @@ class ProductService {
           _id: p.idProducto,
           id: p.idProducto,
           idProducto: p.idProducto,
-          nombre: p.nombre,
+          nombre: sanitizeChazinBrandName(p.nombre),
           precio: realPrecio,
           descripcion: p.descripcion || '',
           imagen: sanitizeProductImageUrl(p.imagen),

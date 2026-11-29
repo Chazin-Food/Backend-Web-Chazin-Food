@@ -1586,6 +1586,24 @@ async function ensureInsumoPaqueteSchemaOnce() {
   return _insumoPaqueteSchemaPromise;
 }
 
+/**
+ * Normaliza en BD cualquier referencia heredada "Papas Corral" -> "Papas Chazin"
+ * en productos y variantes para mantener 100% coherencia con la marca Chazin Food.
+ */
+async function ensureChazinBrandProductNames() {
+  try {
+    const sequelize = connectDB.sequelize;
+    await sequelize.query(
+      "UPDATE `producto` SET `nombre` = REPLACE(`nombre`, 'Papas Corral', 'Papas Chazin') WHERE `nombre` LIKE '%Papas Corral%'"
+    );
+    await sequelize.query(
+      "UPDATE `variante` SET `nombre` = REPLACE(`nombre`, 'Papas Corral', 'Papas Chazin') WHERE `nombre` LIKE '%Papas Corral%'"
+    );
+  } catch (err) {
+    console.warn('[DB Migration] ⚠️ No se pudo normalizar nombres de marca en producto/variante:', err.message);
+  }
+}
+
 module.exports = {
   resetAutoIncrement,
   resequenceTableIds,
@@ -1621,5 +1639,6 @@ module.exports = {
   ensureZanahoriaInsumoRealOnce,
   ensureValidationPendingDevolucionOnce,
   ensureInsumoPaqueteSchema,
-  ensureInsumoPaqueteSchemaOnce
+  ensureInsumoPaqueteSchemaOnce,
+  ensureChazinBrandProductNames
 };
