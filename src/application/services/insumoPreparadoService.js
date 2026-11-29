@@ -2,7 +2,7 @@ const { Op } = require('sequelize');
 const { InsumoPreparado, DetalleInsumoPreparadoInsumo, Insumo, LoteInsumo, FichaTecnica, DetalleFichaInsumo } = require('../../persistence/models');
 const { getColombiaDateISO } = require('../../infrastructure/utils/colombiaDateUtils');
 const { computeInsumoStockBreakdown, groupLotesByInsumo } = require('../../infrastructure/utils/stockFefoUtils');
-const { ensureInsumoPaqueteSchemaOnce } = require('../../infrastructure/utils/dbUtils');
+const { ensureInsumoPaqueteSchemaOnce, ensureFichaTecnicaPreparadoFKFixOnce } = require('../../infrastructure/utils/dbUtils');
 
 function parsePaqueteSize(tamanioPaquete) {
   if (!tamanioPaquete) return 1;
@@ -251,11 +251,11 @@ class InsumoPreparadoService {
           required: false,
           where: { estado: 1 },
           include: [
-              {
-                model: DetalleFichaInsumo,
-                as: 'detalles',
-                include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
-              }
+            {
+              model: DetalleFichaInsumo,
+              as: 'detalles',
+              include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
+            }
           ]
         }
       ]
@@ -271,10 +271,10 @@ class InsumoPreparadoService {
     const insumoIds = (p.detalles || []).map(d => Number(d.idInsumo)).filter(Boolean);
     const lotesRows = insumoIds.length > 0
       ? await LoteInsumo.findAll({
-          attributes: ['idLote', 'idInsumo', 'cantidad', 'cantidadDisponible', 'fechaVencimiento', 'estado'],
-          where: { idInsumo: insumoIds, estado: { [Op.ne]: 'AGOTADO' } },
-          raw: true
-        }).catch(() => [])
+        attributes: ['idLote', 'idInsumo', 'cantidad', 'cantidadDisponible', 'fechaVencimiento', 'estado'],
+        where: { idInsumo: insumoIds, estado: { [Op.ne]: 'AGOTADO' } },
+        raw: true
+      }).catch(() => [])
       : [];
     const lotesByInsumo = groupLotesByInsumo(lotesRows);
 
@@ -352,6 +352,7 @@ class InsumoPreparadoService {
 
   static async create(data) {
     await ensureInsumoPaqueteSchemaOnce();
+    await ensureFichaTecnicaPreparadoFKFixOnce();
     const {
       nombre, descripcion, unidadMedida, rendimiento, unidadRendimiento, precioVenta,
       insumos, componentes, costoTotal: inputCosto, estado, fichaTecnica,
@@ -456,7 +457,7 @@ class InsumoPreparadoService {
       detalle: `Se creó el insumo preparado: ${preparado.nombre}`,
       motivo: 'Registro inicial de insumo preparado',
       skipStockUpdate: true
-    }).catch(() => {});
+    }).catch(() => { });
 
     return this.getById(preparado.id);
   }
@@ -516,10 +517,10 @@ class InsumoPreparadoService {
         .filter(n => Number.isFinite(n) && n > 0);
       const dbInsumos = insumoIds.length > 0 && typeof Insumo.findAll === 'function'
         ? await Insumo.findAll({
-            where: { idInsumo: insumoIds },
-            attributes: ['idInsumo', 'precioUnitario'],
-            raw: true
-          }).catch(() => [])
+          where: { idInsumo: insumoIds },
+          attributes: ['idInsumo', 'precioUnitario'],
+          raw: true
+        }).catch(() => [])
         : [];
       const priceMap = new Map(
         dbInsumos.map(row => [Number(row.idInsumo), parseFloat(row.precioUnitario || 0)])
@@ -569,7 +570,7 @@ class InsumoPreparadoService {
       detalle: `Se actualizaron los datos del insumo preparado: ${p.nombre}`,
       motivo: 'Actualización de insumo preparado',
       skipStockUpdate: true
-    }).catch(() => {});
+    }).catch(() => { });
 
     return this.getById(id);
   }
@@ -598,7 +599,7 @@ class InsumoPreparadoService {
       detalle: `Se movió a la papelera el insumo preparado: ${p.nombre}`,
       motivo: 'Envío a papelera de preparado',
       skipStockUpdate: true
-    }).catch(() => {});
+    }).catch(() => { });
 
     return { message: 'Insumo preparado movido a la papelera' };
   }
@@ -621,7 +622,7 @@ class InsumoPreparadoService {
       detalle: `Se restauró el insumo preparado: ${p.nombre}`,
       motivo: 'Restauración desde papelera de preparado',
       skipStockUpdate: true
-    }).catch(() => {});
+    }).catch(() => { });
 
     return this.getById(id);
   }
@@ -652,7 +653,7 @@ class InsumoPreparadoService {
       detalle: `Se eliminó permanentemente el insumo preparado: ${nombrePreparado}`,
       motivo: 'Eliminación física definitiva de preparado',
       skipStockUpdate: true
-    }).catch(() => {});
+    }).catch(() => { });
 
     const count = await InsumoPreparado.count();
     if (count === 0) {
