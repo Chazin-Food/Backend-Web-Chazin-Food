@@ -17,6 +17,14 @@ const {
   extractRemovedIngredientSignals
 } = require('../../infrastructure/utils/observationInsumoUtils');
 
+function sanitizeBrandProductName(rawName) {
+  if (typeof rawName !== 'string' || !rawName) return rawName || '';
+  return rawName
+    .replace(/\bPapas\s+Corral\b/gi, 'Papas Chazin')
+    .replace(/\bEl\s+Corral\b/gi, 'Chazin Food')
+    .replace(/\bCorral\b/gi, 'Chazin');
+}
+
 const getProductEmoji = (nombre = "") => {
   const n = (nombre || "").toLowerCase();
   if (n.includes("hambur")) return "🍔";
@@ -388,9 +396,9 @@ class ProduccionService {
             const qty = Number(d.cantidad) || 1;
             totalItemsCount += qty;
 
-            const safeVarNombre = !isSystemZero ? d.variante?.nombre : '';
-            let itemNombre = d.observaciones || safeVarNombre || prod?.nombre || `Producto #${d.idVariante || d.idDetalleVenta}`;
-            const pName = prod?.nombre || "";
+            const safeVarNombre = !isSystemZero ? sanitizeBrandProductName(d.variante?.nombre || '') : '';
+            let itemNombre = sanitizeBrandProductName(d.observaciones || safeVarNombre || prod?.nombre || `Producto #${d.idVariante || d.idDetalleVenta}`);
+            const pName = sanitizeBrandProductName(prod?.nombre || "");
             const vName = safeVarNombre || "";
 
             if (pName && vName) {
@@ -417,7 +425,7 @@ class ProduccionService {
                 if (typeof d.observaciones === 'string' && d.observaciones.startsWith('{')) {
                   const parsed = JSON.parse(d.observaciones);
                   itemObs = parsed.nota || parsed.observaciones || parsed.especificaciones || "";
-                  if (parsed.nombre && !prod?.nombre) itemNombre = parsed.nombre;
+                  if (parsed.nombre && !prod?.nombre) itemNombre = sanitizeBrandProductName(parsed.nombre);
                   if (Array.isArray(parsed.adiciones)) itemAdiciones = parsed.adiciones;
                 } else {
                   itemObs = d.observaciones;
@@ -948,14 +956,14 @@ class ProduccionService {
               idProducto: p.idProducto || null,
               idVariante: p.idVariante || null,
               esVarianteBase: Boolean(p.esVarianteBase),
-              varianteNombre: !p.esVarianteBase ? (p.varianteNombre || p.nombreVariante || null) : null,
+              varianteNombre: !p.esVarianteBase ? sanitizeBrandProductName(p.varianteNombre || p.nombreVariante || '') || null : null,
               varianteDescripcion: !p.esVarianteBase ? (p.varianteDescripcion || null) : null,
               varianteEspecificaciones: !p.esVarianteBase ? (p.varianteEspecificaciones || null) : null,
               especificacionesProducto: null,
               varianteCambios: (!p.esVarianteBase && Array.isArray(p.varianteCambios)) ? p.varianteCambios : [],
               esVarianteDeEvento: Boolean(!p.esVarianteBase && p.esVarianteDeEvento),
               ingredientesRemovidos: Array.isArray(p.ingredientesRemovidos) ? p.ingredientesRemovidos : [],
-              nombre: p.nombre || "Producto",
+              nombre: sanitizeBrandProductName(p.nombre || "Producto"),
               cantidad: kitchenQtyFallback,
               cantidadFacturada: qty,
               isPromo2x1: isPromo2x1Fallback,
