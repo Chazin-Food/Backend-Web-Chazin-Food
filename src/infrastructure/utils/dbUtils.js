@@ -1604,6 +1604,65 @@ async function ensureChazinBrandProductNames() {
   }
 }
 
+/**
+ * Elimina UNA sola vez (idempotente vía `sistemamigracion`) la variante auto-sembrada
+ * "Botella 1.5 Litros" en Agua Cristal (#10) que no fue creada manualmente por el administrador.
+ * Si el administrador agrega un tamaño a futuro, recibirá un nuevo idVariante y no será tocado.
+ */
+async function cleanupAutoSeededAguaSizeVariant() {
+  const MIGRATION_KEY = 'cleanup_agua_15l_seed_v1';
+  try {
+    const sequelize = connectDB.sequelize;
+    await sequelize.query(
+      'CREATE TABLE IF NOT EXISTS `sistemamigracion` (`clave` VARCHAR(100) NOT NULL PRIMARY KEY, `fechaAplicacion` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)'
+    ).catch(() => {});
+
+    const [migRows] = await sequelize.query(
+      'SELECT `clave` FROM `sistemamigracion` WHERE `clave` = ? LIMIT 1',
+      { replacements: [MIGRATION_KEY] }
+    ).catch(() => [[]]);
+    if (migRows && migRows.length > 0) return false;
+
+    const [targetVars] = await sequelize.query(
+      "SELECT `idVariante` FROM `variante` WHERE `idProducto` = 10 AND (`idVariante` = 180011 OR (LOWER(TRIM(`nombre`)) = 'botella 1.5 litros' AND (`imagen` IS NULL OR TRIM(`imagen`) = '')))"
+    ).catch(() => [[]]);
+
+    for (const row of targetVars || []) {
+      const vId = Number(row.idVariante);
+      if (!vId) continue;
+      const [sales] = await sequelize.query(
+        'SELECT `idDetalleVenta` FROM `detalleventaproducto` WHERE `idVariante` = ? LIMIT 1',
+        { replacements: [vId] }
+      ).catch(() => [[]]);
+
+      await sequelize.query(
+        'DELETE dfi FROM `detallefichainsumo` dfi INNER JOIN `fichatecnica` ft ON ft.`idFichaTecnica` = dfi.`idFichaTecnica` WHERE ft.`idVariante` = ?',
+        { replacements: [vId] }
+      ).catch(() => {});
+      await sequelize.query(
+        'DELETE FROM `fichatecnica` WHERE `idVariante` = ?',
+        { replacements: [vId] }
+      ).catch(() => {});
+
+      if (!sales || sales.length === 0) {
+        await sequelize.query('DELETE FROM `variante_insumo` WHERE `idVariante` = ?', { replacements: [vId] }).catch(() => {});
+        await sequelize.query('DELETE FROM `variante` WHERE `idVariante` = ?', { replacements: [vId] }).catch(() => {});
+      } else {
+        await sequelize.query('UPDATE `variante` SET `estado` = 0 WHERE `idVariante` = ?', { replacements: [vId] }).catch(() => {});
+      }
+    }
+
+    await sequelize.query(
+      'INSERT IGNORE INTO `sistemamigracion` (`clave`) VALUES (?)',
+      { replacements: [MIGRATION_KEY] }
+    ).catch(() => {});
+    return true;
+  } catch (err) {
+    console.warn('[DB Migration] ⚠️ No se pudo limpiar variante auto-sembrada de Agua Cristal:', err.message);
+    return false;
+  }
+}
+
 module.exports = {
   resetAutoIncrement,
   resequenceTableIds,
@@ -1640,5 +1699,6 @@ module.exports = {
   ensureValidationPendingDevolucionOnce,
   ensureInsumoPaqueteSchema,
   ensureInsumoPaqueteSchemaOnce,
-  ensureChazinBrandProductNames
+  ensureChazinBrandProductNames,
+  cleanupAutoSeededAguaSizeVariant
 };

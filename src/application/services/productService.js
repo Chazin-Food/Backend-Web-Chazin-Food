@@ -606,6 +606,14 @@ class ProductService {
           const isEvtVar = Boolean(v?.creadaPorEvento || v?.idEvento);
           const isDummy = !isEvtVar && isDummyOrBaseVariant(v?.nombre, p.nombre);
           if (isDummy) return false;
+          // Ocultar únicamente el registro huérfano #180011 auto-sembrado en Agua Cristal (#10);
+          // cualquier tamaño agregado manualmente por el administrador tendrá otro idVariante y se mostrará con normalidad.
+          const isLegacyAutoSeededAgua15L =
+            Number(p.idProducto) === 10 &&
+            Number(v?.idVariante) === 180011 &&
+            String(v?.nombre || '').trim().toLowerCase() === 'botella 1.5 litros' &&
+            !(typeof v?.imagen === 'string' && v.imagen.trim());
+          if (isLegacyAutoSeededAgua15L) return false;
           if (onlyActiveVariants) {
             return v?.estado === undefined || v?.estado === null || Number(v.estado) !== 0;
           }
@@ -1178,24 +1186,32 @@ class ProductService {
           if (!hasSales) {
             await VarianteInsumo.destroy({ where: { idVariante: removeId } }).catch(() => null);
             await Variante.destroy({ where: { idVariante: removeId } }).catch(() => null);
+          } else {
+            // Preservar integridad histórica en detalleventaproducto, pero desactivar para que no reaparezca en catálogo/POS
+            await Variante.update({ estado: 0 }, { where: { idVariante: removeId } }).catch(() => null);
           }
         }
       } else {
         // El producto se guardó sin variantes adicionales (producto simple)
         if (existingVariantes.length > 0) {
-          await FichaTecnicaService.deleteByVarianteId(existingVariantes[0].idVariante).catch(() => null);
+          const keepBase =
+            existingVariantes.find(ev => isDummyOrBaseVariant(ev.nombre, p.nombre)) ||
+            existingVariantes[0];
+          await FichaTecnicaService.deleteByVarianteId(keepBase.idVariante).catch(() => null);
           await Variante.update(
-            { nombre: `${p.nombre.trim()} - base`, precio: basePrice },
-            { where: { idVariante: existingVariantes[0].idVariante } }
+            { nombre: `${p.nombre.trim()} - base`, precio: basePrice, estado: p.estado !== undefined ? p.estado : 1 },
+            { where: { idVariante: keepBase.idVariante } }
           );
-          await VarianteInsumo.destroy({ where: { idVariante: existingVariantes[0].idVariante } });
-          for (let i = 1; i < existingVariantes.length; i++) {
-            const remVar = existingVariantes[i];
+          await VarianteInsumo.destroy({ where: { idVariante: keepBase.idVariante } });
+          for (const remVar of existingVariantes) {
+            if (Number(remVar.idVariante) === Number(keepBase.idVariante)) continue;
             await FichaTecnicaService.deleteByVarianteId(remVar.idVariante).catch(() => null);
             const hasSales = await DetalleVentaProducto.findOne({ where: { idVariante: remVar.idVariante } }).catch(() => null);
             if (!hasSales) {
               await VarianteInsumo.destroy({ where: { idVariante: remVar.idVariante } }).catch(() => null);
               await Variante.destroy({ where: { idVariante: remVar.idVariante } }).catch(() => null);
+            } else {
+              await Variante.update({ estado: 0 }, { where: { idVariante: remVar.idVariante } }).catch(() => null);
             }
           }
         }

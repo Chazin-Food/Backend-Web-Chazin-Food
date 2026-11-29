@@ -185,12 +185,6 @@ const DRINK_PRODUCT_VARIANTS = [
     ]
   },
   {
-    idProducto: 10,
-    variants: [
-      { nombre: 'Botella 1.5 Litros', precio: 5500, idInsumo: 31 }
-    ]
-  },
-  {
     idProducto: 9,
     variants: [
       { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 30 },

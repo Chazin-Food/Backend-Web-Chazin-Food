@@ -33,7 +33,8 @@ const {
   ensureZanahoriaInsumoReal,
   ensureValidationPendingDevolucionOnce,
   ensureInsumoPaqueteSchema,
-  ensureChazinBrandProductNames
+  ensureChazinBrandProductNames,
+  cleanupAutoSeededAguaSizeVariant
 } = require('../src/infrastructure/utils/dbUtils');
 const { ensureCatalogVariantsAndDrinkFichas } = require('../src/infrastructure/utils/catalogVariantsSync');
 
@@ -71,6 +72,7 @@ async function initializeDatabaseSchema() {
     await ensureValidationPendingDevolucionOnce();
     await ensureCatalogVariantsAndDrinkFichas();
     await ensureChazinBrandProductNames();
+    await cleanupAutoSeededAguaSizeVariant();
     try {
       const [results] = await sequelize.query(
         "SELECT COUNT(*) as cnt FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'venta' AND COLUMN_NAME = 'tipoVenta'"

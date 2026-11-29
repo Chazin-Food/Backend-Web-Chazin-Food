@@ -1517,35 +1517,6 @@ WHERE v.`idProducto` = 16 AND LOWER(TRIM(v.`nombre`)) = LOWER('Mega Botella 2.5 
   AND NOT EXISTS (SELECT 1 FROM `detallefichainsumo` dfi WHERE dfi.`idFichaTecnica` = ft.`idFichaTecnica`)
 LIMIT 1;
 
--- Producto #10
-INSERT INTO `variante` (`idProducto`, `nombre`, `descripcion`, `precio`, `estado`)
-SELECT p.`idProducto`, 'Botella 1.5 Litros', CONCAT(p.`nombre`, ' (Botella 1.5 Litros)'), 5500.00, COALESCE(p.`estado`, 1)
-FROM `producto` p
-WHERE p.`idProducto` = 10 AND COALESCE(p.`eliminado`, 0) = 0
-  AND NOT EXISTS (SELECT 1 FROM `variante` v WHERE v.`idProducto` = 10 AND LOWER(TRIM(v.`nombre`)) = LOWER('Botella 1.5 Litros'));
-UPDATE `variante` SET `precio` = 5500.00
-WHERE `idProducto` = 10 AND LOWER(TRIM(`nombre`)) = LOWER('Botella 1.5 Litros') AND ABS(COALESCE(`precio`, 0) - 5500.00) > 0.01;
-INSERT INTO `variante_insumo` (`idVariante`, `tipoAccion`, `idInsumo`, `idInsumoReemplazado`, `cantidad`, `unidadMedida`, `observaciones`)
-SELECT v.`idVariante`, 'AGREGAR', 31, NULL, 1.00, 'und', NULL
-FROM `variante` v
-WHERE v.`idProducto` = 10 AND LOWER(TRIM(v.`nombre`)) = LOWER('Botella 1.5 Litros')
-  AND EXISTS (SELECT 1 FROM `insumo` i WHERE i.`idInsumo` = 31)
-  AND NOT EXISTS (SELECT 1 FROM `variante_insumo` vi WHERE vi.`idVariante` = v.`idVariante`)
-LIMIT 1;
-INSERT INTO `fichatecnica` (`idVariante`, `descripcion`, `fechaCreacion`, `idProducto`, `idInsumo`, `tipo`, `procedimiento`, `tiempoPreparacion`, `rendimiento`, `especificaciones`, `caracteristicas`, `informacionNutricional`, `condicionesAlmacenamiento`, `vidaUtil`, `observaciones`, `versionActual`, `estado`)
-SELECT v.`idVariante`, CONCAT(p.`nombre`, ' — ', v.`nombre`), NOW(), 10, NULL, 'VARIANTE', 'Servir bebida refrigerada entre 2°C y 4°C según presentación.', 1, '1 porción', '', CONCAT('Variante: ', v.`nombre`), '', '', '', '', 1, 1
-FROM `variante` v INNER JOIN `producto` p ON p.`idProducto` = v.`idProducto`
-WHERE v.`idProducto` = 10 AND LOWER(TRIM(v.`nombre`)) = LOWER('Botella 1.5 Litros')
-  AND NOT EXISTS (SELECT 1 FROM `fichatecnica` ft WHERE ft.`idVariante` = v.`idVariante` AND ft.`tipo` = 'VARIANTE' AND ft.`estado` = 1)
-LIMIT 1;
-INSERT INTO `detallefichainsumo` (`idFichaTecnica`, `idInsumo`, `cantidad`, `unidadMedida`)
-SELECT ft.`idFichaTecnica`, 31, 1.00, 'und'
-FROM `fichatecnica` ft INNER JOIN `variante` v ON v.`idVariante` = ft.`idVariante`
-WHERE v.`idProducto` = 10 AND LOWER(TRIM(v.`nombre`)) = LOWER('Botella 1.5 Litros') AND ft.`tipo` = 'VARIANTE' AND ft.`estado` = 1
-  AND EXISTS (SELECT 1 FROM `insumo` i WHERE i.`idInsumo` = 31)
-  AND NOT EXISTS (SELECT 1 FROM `detallefichainsumo` dfi WHERE dfi.`idFichaTecnica` = ft.`idFichaTecnica`)
-LIMIT 1;
-
 -- Producto #9
 INSERT INTO `variante` (`idProducto`, `nombre`, `descripcion`, `precio`, `estado`)
 SELECT p.`idProducto`, 'Botella 1.5 Litros', CONCAT(p.`nombre`, ' (Botella 1.5 Litros)'), 10500.00, COALESCE(p.`estado`, 1)
