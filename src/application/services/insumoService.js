@@ -448,9 +448,13 @@ class InsumoService {
       if (prov) idProveedor = prov.idProveedor;
     }
 
-    const existing = await Insumo.findOne({ where: { nombre: nombre.trim(), eliminado: 0 } });
-    if (existing) {
-      const error = new Error('Ya existe un insumo activo registrado con ese nombre');
+    const nombreTrim = nombre.trim();
+    const [existing, existingPrep] = await Promise.all([
+      Insumo.findOne({ where: { nombre: nombreTrim, eliminado: 0 }, attributes: ['idInsumo'] }),
+      InsumoPreparado.findOne({ where: { nombre: nombreTrim, eliminado: 0 }, attributes: ['id'] })
+    ]);
+    if (existing || existingPrep) {
+      const error = new Error(`Ya existe un insumo con el nombre "${nombreTrim}". Los nombres deben ser únicos entre insumos base y preparados.`);
       error.statusCode = 400;
       throw error;
     }

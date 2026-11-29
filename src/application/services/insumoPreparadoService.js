@@ -39,6 +39,9 @@ function convertPrepUnits(amount, fromUnit, toUnit, insumoObj = null) {
   if (isPaq(to) && isUnd(from)) {
     return Number(amount) / parsePaqueteSize(insumoObj?.tamanioPaquete);
   }
+  if (isUnd(to) && isPaq(from)) {
+    return Number(amount) * parsePaqueteSize(insumoObj?.tamanioPaquete);
+  }
 
   const weightToGr = (u) => {
     if (isKg(u)) return 1000;
@@ -72,35 +75,9 @@ function validatePrepUnit(unidadMedida) {
 function validatePrepIngredients(itemsList) {
   if (!Array.isArray(itemsList)) return;
   for (const item of itemsList) {
-    const u = String(item.unidadMedida || 'und').toLowerCase().trim();
     const cant = parseFloat(item.cantidad || 0);
-    if (u.includes('paq')) {
-      const error = new Error('No se permite la unidad "Paquete" en los ingredientes de un insumo preparado.');
-      error.statusCode = 400;
-      throw error;
-    }
-    if ((u === 'gr' || u.startsWith('gram')) && cant > 1000) {
-      const error = new Error('La cantidad requerida de un ingrediente en gramos no puede superar los 1000 gr.');
-      error.statusCode = 400;
-      throw error;
-    }
-    if ((u === 'kg' || u.startsWith('kilo')) && cant > 2) {
-      const error = new Error('La cantidad requerida de un ingrediente en kilogramos no puede superar los 2 kg.');
-      error.statusCode = 400;
-      throw error;
-    }
-    if ((u === 'ml' || u.startsWith('mililit') || u === 'cc') && cant > 1000) {
-      const error = new Error('La cantidad requerida de un ingrediente en mililitros no puede superar los 1000 ml.');
-      error.statusCode = 400;
-      throw error;
-    }
-    if ((u === 'und' || u === 'ud' || u.startsWith('unidad')) && cant > 5) {
-      const error = new Error('La cantidad requerida de un ingrediente en unidades no puede superar las 5 und.');
-      error.statusCode = 400;
-      throw error;
-    }
-    if ((u.startsWith('porc')) && cant > 5) {
-      const error = new Error('La cantidad requerida de un ingrediente en porciones no puede superar las 5 porciones.');
+    if (cant <= 0 || isNaN(cant)) {
+      const error = new Error('La cantidad del ingrediente debe ser mayor a cero.');
       error.statusCode = 400;
       throw error;
     }
@@ -380,8 +357,19 @@ class InsumoPreparadoService {
       insumos, componentes, costoTotal: inputCosto, estado, fichaTecnica,
       esAdicion, precioAdicion, imagen, porcionMinimaCantidad, porcionMinimaUnidad
     } = data;
-    if (!nombre) {
+    if (!nombre || !String(nombre).trim()) {
       const error = new Error('El nombre del insumo preparado es requerido');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const nombreTrim = String(nombre).trim();
+    const [existeBase, existePrep] = await Promise.all([
+      Insumo.findOne({ where: { nombre: nombreTrim, eliminado: 0 }, attributes: ['idInsumo'] }),
+      InsumoPreparado.findOne({ where: { nombre: nombreTrim, eliminado: 0 }, attributes: ['id'] })
+    ]);
+    if (existeBase || existePrep) {
+      const error = new Error(`Ya existe un insumo con el nombre "${nombreTrim}". Los nombres deben ser únicos entre insumos base y preparados.`);
       error.statusCode = 400;
       throw error;
     }
@@ -492,7 +480,19 @@ class InsumoPreparadoService {
       validatePrepUnit(unidadMedida);
       p.unidadMedida = unidadMedida;
     }
-    if (nombre !== undefined) p.nombre = nombre;
+    if (nombre !== undefined) {
+      const nombreTrim = String(nombre).trim();
+      const [existeBase, existePrep] = await Promise.all([
+        Insumo.findOne({ where: { nombre: nombreTrim, eliminado: 0 }, attributes: ['idInsumo'] }),
+        InsumoPreparado.findOne({ where: { nombre: nombreTrim, eliminado: 0, id: { [Op.ne]: id } }, attributes: ['id'] })
+      ]);
+      if (existeBase || existePrep) {
+        const error = new Error(`Ya existe un insumo con el nombre "${nombreTrim}". Los nombres deben ser únicos entre insumos base y preparados.`);
+        error.statusCode = 400;
+        throw error;
+      }
+      p.nombre = nombreTrim;
+    }
     if (descripcion !== undefined) p.descripcion = descripcion;
     if (rendimiento !== undefined) p.rendimiento = rendimiento;
     if (unidadRendimiento !== undefined) p.unidadRendimiento = unidadRendimiento;
