@@ -7,6 +7,75 @@ const isRoleEstadoActive = (estado) =>
   estado === true ||
   String(estado ?? '').trim().toLowerCase() === 'activo';
 
+/**
+ * Asegura que todos los nombres de permisos existan en la tabla `permiso`
+ * y devuelve sus `idPermiso` reales re-consultados desde la base de datos.
+ * (Evita el bug de Sequelize MySQL/TiDB donde `Permiso.bulkCreate` devuelve `idPermiso = null`.)
+ */
+async function resolvePermisoIds(cleanPermisos = [], transaction = undefined) {
+  if (!Array.isArray(cleanPermisos) || cleanPermisos.length === 0) return [];
+
+  const existingPermisos = await Permiso.findAll({
+    where: { nombrePermiso: cleanPermisos },
+    transaction
+  });
+
+  const existingByLower = new Map();
+  for (const p of existingPermisos) {
+    const key = String(p.nombrePermiso || '').trim().toLowerCase();
+    if (key && p.idPermiso) {
+      existingByLower.set(key, p.idPermiso);
+    }
+  }
+
+  const missingPermNames = cleanPermisos.filter(
+    (pName) => !existingByLower.has(pName.toLowerCase())
+  );
+
+  if (missingPermNames.length > 0) {
+    await Permiso.bulkCreate(
+      missingPermNames.map((pName) => ({ nombrePermiso: pName })),
+      { ignoreDuplicates: true, transaction }
+    );
+
+    const refreshedPermisos = await Permiso.findAll({
+      where: { nombrePermiso: cleanPermisos },
+      transaction
+    });
+    for (const p of refreshedPermisos) {
+      const key = String(p.nombrePermiso || '').trim().toLowerCase();
+      if (key && p.idPermiso) {
+        existingByLower.set(key, p.idPermiso);
+      }
+    }
+  }
+
+  // Respaldo individual ante cualquier diferencia de collation o concurrencia
+  for (const pName of cleanPermisos) {
+    const key = pName.toLowerCase();
+    if (!existingByLower.has(key)) {
+      const [permRecord] = await Permiso.findOrCreate({
+        where: { nombrePermiso: pName },
+        defaults: { nombrePermiso: pName },
+        transaction
+      });
+      if (permRecord?.idPermiso) {
+        existingByLower.set(key, permRecord.idPermiso);
+      }
+    }
+  }
+
+  const uniqueIds = new Set();
+  for (const pName of cleanPermisos) {
+    const idPermiso = existingByLower.get(pName.toLowerCase());
+    if (idPermiso) {
+      uniqueIds.add(idPermiso);
+    }
+  }
+
+  return Array.from(uniqueIds);
+}
+
 class RoleService {
   static async getAllRoles() {
     const roles = await Role.findAll({
@@ -84,36 +153,29 @@ class RoleService {
       throw error;
     }
 
-    const role = await Role.create({
-      nombre: cleanNombre,
-      descripcion: descripcion ? descripcion.trim() : '',
-      estado: 1
-    });
-
-    // Optimización masiva de permisos en lote (reduce de N consultas a 2)
-    const existingPermisos = await Permiso.findAll({
-      where: { nombrePermiso: cleanPermisos }
-    });
-    const existingMap = new Map(existingPermisos.map(p => [p.nombrePermiso, p.idPermiso]));
-
-    const missingPermNames = cleanPermisos.filter(pName => !existingMap.has(pName));
-    if (missingPermNames.length > 0) {
-      const createdPerms = await Permiso.bulkCreate(
-        missingPermNames.map(pName => ({ nombrePermiso: pName }))
+    const sequelize = Role.sequelize;
+    const role = await sequelize.transaction(async (transaction) => {
+      const createdRole = await Role.create(
+        {
+          nombre: cleanNombre,
+          descripcion: descripcion ? descripcion.trim() : '',
+          estado: 1
+        },
+        { transaction }
       );
-      createdPerms.forEach(p => existingMap.set(p.nombrePermiso, p.idPermiso));
-    }
 
-    const rolPermisoRecords = cleanPermisos
-      .map(pName => {
-        const idPermiso = existingMap.get(pName);
-        return idPermiso ? { idRol: role.idRol, idPermiso } : null;
-      })
-      .filter(Boolean);
+      const permisoIds = await resolvePermisoIds(cleanPermisos, transaction);
+      const rolPermisoRecords = permisoIds.map((idPermiso) => ({
+        idRol: createdRole.idRol,
+        idPermiso
+      }));
 
-    if (rolPermisoRecords.length > 0) {
-      await RolPermiso.bulkCreate(rolPermisoRecords);
-    }
+      if (rolPermisoRecords.length > 0) {
+        await RolPermiso.bulkCreate(rolPermisoRecords, { transaction });
+      }
+
+      return createdRole;
+    });
 
     invalidateNamespaces(['roles', 'usuarios']);
     return this.getRoleById(role.idRol);
@@ -146,8 +208,6 @@ class RoleService {
     if (descripcion !== undefined) role.descripcion = descripcion ? descripcion.trim() : '';
     if (estado !== undefined) role.estado = isRoleEstadoActive(estado) ? 1 : 0;
 
-    await role.save();
-
     if (permisos && Array.isArray(permisos)) {
       const cleanPermisos = [...new Set(permisos.map(p => String(p || '').trim()).filter(Boolean))];
       if (cleanPermisos.length === 0) {
@@ -156,31 +216,27 @@ class RoleService {
         throw error;
       }
 
-      // Optimización de rendimiento: consulta en lote (bulk)
-      const existingPermisos = await Permiso.findAll({
-        where: { nombrePermiso: cleanPermisos }
+      const sequelize = Role.sequelize;
+      await sequelize.transaction(async (transaction) => {
+        await role.save({ transaction });
+
+        const permisoIds = await resolvePermisoIds(cleanPermisos, transaction);
+        if (permisoIds.length === 0) {
+          const error = new Error('No se pudieron resolver los permisos seleccionados para el rol');
+          error.statusCode = 400;
+          throw error;
+        }
+
+        const rolPermisoRecords = permisoIds.map((idPermiso) => ({
+          idRol: Number(id),
+          idPermiso
+        }));
+
+        await RolPermiso.destroy({ where: { idRol: Number(id) }, transaction });
+        await RolPermiso.bulkCreate(rolPermisoRecords, { transaction });
       });
-      const existingMap = new Map(existingPermisos.map(p => [p.nombrePermiso, p.idPermiso]));
-
-      const missingPermNames = cleanPermisos.filter(pName => !existingMap.has(pName));
-      if (missingPermNames.length > 0) {
-        const createdPerms = await Permiso.bulkCreate(
-          missingPermNames.map(pName => ({ nombrePermiso: pName }))
-        );
-        createdPerms.forEach(p => existingMap.set(p.nombrePermiso, p.idPermiso));
-      }
-
-      const rolPermisoRecords = cleanPermisos
-        .map(pName => {
-          const idPermiso = existingMap.get(pName);
-          return idPermiso ? { idRol: Number(id), idPermiso } : null;
-        })
-        .filter(Boolean);
-
-      await RolPermiso.destroy({ where: { idRol: id } });
-      if (rolPermisoRecords.length > 0) {
-        await RolPermiso.bulkCreate(rolPermisoRecords);
-      }
+    } else {
+      await role.save();
     }
 
     invalidateNamespaces(['roles', 'usuarios']);
@@ -218,5 +274,7 @@ class RoleService {
     return { message: 'Rol eliminado correctamente' };
   }
 }
+
+RoleService.resolvePermisoIds = resolvePermisoIds;
 
 module.exports = RoleService;

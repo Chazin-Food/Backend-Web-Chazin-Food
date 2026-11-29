@@ -107,6 +107,71 @@ test('6. Permisos solo granulares y comparación insensible a mayúsculas en acc
   assert.equal(userHasPrivilege(user, 'Clientes', 'Crear'), false);
 });
 
-if (!process.exitCode) {
-  console.log(`\n✅ ${passed}/${passed} pruebas de authMiddleware pasaron correctamente.`);
+async function runAsyncTests() {
+  const { Permiso } = require('../src/persistence/models');
+  const RoleService = require('../src/application/services/roleService');
+
+  // Simular MySQL/TiDB Cloud donde Sequelize bulkCreate devuelve idPermiso = null
+  const dbRows = [
+    { idPermiso: 13, nombrePermiso: 'Clientes' },
+    { idPermiso: 14, nombrePermiso: 'Gestión de Ventas' }
+  ];
+  let nextId = 30001;
+
+  const origFindAll = Permiso.findAll;
+  const origBulkCreate = Permiso.bulkCreate;
+  const origFindOrCreate = Permiso.findOrCreate;
+
+  try {
+    Permiso.findAll = async ({ where }) => {
+      const wanted = new Set((where?.nombrePermiso || []).map((n) => String(n).toLowerCase()));
+      return dbRows.filter((r) => wanted.has(r.nombrePermiso.toLowerCase()));
+    };
+    Permiso.bulkCreate = async (records) => {
+      return records.map((rec) => {
+        if (!dbRows.some((r) => r.nombrePermiso.toLowerCase() === rec.nombrePermiso.toLowerCase())) {
+          dbRows.push({ idPermiso: nextId++, nombrePermiso: rec.nombrePermiso });
+        }
+        // Reproduce el bug real de Sequelize MySQL/TiDB: idPermiso viene en null en bulkCreate
+        return { idPermiso: null, nombrePermiso: rec.nombrePermiso };
+      });
+    };
+    Permiso.findOrCreate = async ({ where }) => {
+      const existing = dbRows.find((r) => r.nombrePermiso.toLowerCase() === where.nombrePermiso.toLowerCase());
+      if (existing) return [existing, false];
+      const created = { idPermiso: nextId++, nombrePermiso: where.nombrePermiso };
+      dbRows.push(created);
+      return [created, true];
+    };
+
+    const ids = await RoleService.resolvePermisoIds([
+      'Clientes',
+      'Gestión de Ventas',
+      'Devoluciones',
+      'Devoluciones:Ver',
+      'Devoluciones:Crear',
+      'Devoluciones:Editar'
+    ]);
+
+    assert.equal(ids.length, 6, 'Debe resolver los 6 IDs reales sin perder permisos recién creados');
+    assert.equal(ids.includes(13), true);
+    assert.equal(ids.includes(14), true);
+    assert.equal(ids.every((id) => Number.isInteger(id) && id > 0), true);
+    console.log('  ✓ 7. resolvePermisoIds recupera IDs reales tras bulkCreate aunque Sequelize devuelva idPermiso=null (MySQL/TiDB)');
+    passed++;
+  } catch (err) {
+    console.error('  ✗ 7. resolvePermisoIds recupera IDs reales tras bulkCreate');
+    console.error(err);
+    process.exitCode = 1;
+  } finally {
+    Permiso.findAll = origFindAll;
+    Permiso.bulkCreate = origBulkCreate;
+    Permiso.findOrCreate = origFindOrCreate;
+  }
+
+  if (!process.exitCode) {
+    console.log(`\n✅ ${passed}/${passed} pruebas de authMiddleware y RoleService pasaron correctamente.`);
+  }
 }
+
+runAsyncTests();

@@ -27,6 +27,7 @@ const loginUser = async (req, res, next) => {
 
 const getUserProfile = async (req, res, next) => {
   try {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     const result = await AuthService.getUserProfile(req.user._id || req.user.id);
     res.json(result);
   } catch (error) {
