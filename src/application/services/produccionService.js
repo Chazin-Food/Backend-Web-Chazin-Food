@@ -10,6 +10,12 @@ const {
   formatColombiaTime12: formatColombiaTime,
   formatColombiaTimeWithSeconds12: formatColombiaTimeWithSeconds
 } = require('../../infrastructure/utils/colombiaDateUtils');
+const {
+  normalizeInsumoText,
+  doesTermMatchInsumo,
+  isInsumoRemovedByObservations,
+  extractRemovedIngredientSignals
+} = require('../../infrastructure/utils/observationInsumoUtils');
 
 const getProductEmoji = (nombre = "") => {
   const n = (nombre || "").toLowerCase();
@@ -555,6 +561,22 @@ class ProduccionService {
               }
             }
 
+            const resolvedRemovedForItem = [];
+            const seenRemovedForItem = new Set();
+            const pushResolvedRemoved = (rawName, skipIfCoveredByCanonical = false) => {
+              const clean = String(rawName || '').trim();
+              const norm = normalizeInsumoText(clean);
+              if (!clean || !norm || seenRemovedForItem.has(norm)) return;
+              if (
+                skipIfCoveredByCanonical &&
+                resolvedRemovedForItem.some((existing) => doesTermMatchInsumo(clean, existing))
+              ) {
+                return;
+              }
+              seenRemovedForItem.add(norm);
+              resolvedRemovedForItem.push(clean);
+            };
+
             if (activeFt) {
               const rawDetalles = [...(activeFt.detalles || [])];
               const baseDetByInsumo = new Map((ft?.detalles || []).map(bd => [Number(bd.idInsumo), bd]));
@@ -680,24 +702,35 @@ class ProduccionService {
                 varianteCambios.push(...matchedObsProd.varianteCambios);
               }
 
-              const clientRemoved = Array.isArray(matchedObsProd?.ingredientesRemovidos)
-                ? matchedObsProd.ingredientesRemovidos.map(r => String(r).trim()).filter(Boolean)
-                : [];
-              if (clientRemoved.length > 0) {
-                const lowerRemoved = clientRemoved.map(r => r.toLowerCase());
-                ingredientes = ingredientes.map(ing => {
-                  const rawName = String(ing.nombre || '').replace(/^[+🔄]\s*/, '').replace(/\s*\(.*\)\s*$/, '').toLowerCase();
-                  if (lowerRemoved.some(rem => rawName.includes(rem) || rem.includes(rawName))) {
-                    return {
-                      ...ing,
-                      nombre: `${ing.nombre} (OMITIR - pedido cliente)`,
-                      omitido: true,
-                      tipo: 'REMOVIDO_CLIENTE'
-                    };
-                  }
-                  return ing;
+              // Resolver dinámicamente ingredientes omitidos combinando lista estructurada,
+              // observaciones del plato y especificaciones generales de la orden (mayúsculas/minúsculas/tildes)
+              const cleanDishInsumosForOrder = ingredientes.map((ing) => ({
+                idInsumo: ing.idInsumo,
+                nombre: String(ing.nombre || '')
+                  .replace(/^[+🔄]\s*/, '')
+                  .replace(/\s*\(.*\)\s*$/, '')
+                  .trim()
+              }));
+              ingredientes = ingredientes.map((ing, idx) => {
+                const cleanIng = cleanDishInsumosForOrder[idx];
+                const isRemoved = isInsumoRemovedByObservations(cleanIng, {
+                  detailItem: { observaciones: itemObs || d.observaciones || '' },
+                  obsProdItem: matchedObsProd,
+                  orderObsObj: obsObj,
+                  productContext: itemNombre,
+                  dishInsumos: cleanDishInsumosForOrder
                 });
-              }
+                if (isRemoved) {
+                  if (cleanIng?.nombre) pushResolvedRemoved(cleanIng.nombre);
+                  return {
+                    ...ing,
+                    nombre: `${ing.nombre} (OMITIR - pedido cliente)`,
+                    omitido: true,
+                    tipo: 'REMOVIDO_CLIENTE'
+                  };
+                }
+                return ing;
+              });
 
               const rawPasos = activeFt.procedimiento || activeFt.descripcion || ft?.procedimiento || ft?.descripcion || "";
               const pasos = rawPasos
@@ -767,6 +800,26 @@ class ProduccionService {
                 ingredientes: [],
                 pasos: ["Preparar los ingredientes según porciones", "Cocinar y montar según estándares de la casa"]
               };
+            }
+
+            // Conservar cualquier ingrediente removido explícito que no haya quedado cubierto ya por un insumo canónico de la ficha
+            if (Array.isArray(matchedObsProd?.ingredientesRemovidos)) {
+              for (const r of matchedObsProd.ingredientesRemovidos) {
+                pushResolvedRemoved(r, true);
+              }
+            }
+            // Si el producto no tenía ficha técnica (ej. combo sin ficha propia), rescatar exclusiones escritas en la nota del ítem
+            if (!activeFt && itemObs) {
+              const fallbackSignals = extractRemovedIngredientSignals({
+                detailItem: { observaciones: itemObs },
+                obsProdItem: matchedObsProd
+              });
+              for (const term of fallbackSignals.removedNames) {
+                if (!['azucar', 'hielo', 'pitillo', 'cubiertos', 'servilletas', 'bolsa', 'empaque', 'timbre', 'iva', 'costo'].includes(term)) {
+                  const formatted = term.charAt(0).toUpperCase() + term.slice(1);
+                  pushResolvedRemoved(formatted, true);
+                }
+              }
             }
 
             // Detección de promoción 2x1 ("Paga 1 y lleva 2")
@@ -841,7 +894,7 @@ class ProduccionService {
               varianteCambios: !esVarianteBaseFinal ? varianteCambios : [],
               esVarianteDeEvento: Boolean(!esVarianteBaseFinal && (d.variante?.creadaPorEvento || d.variante?.idEvento || matchedObsProd?.esVarianteDeEvento)),
               eventoOrigenNombre: !esVarianteBaseFinal ? (d.variante?.evento?.nombreEvento || d.variante?.evento?.nombre || null) : null,
-              ingredientesRemovidos: Array.isArray(matchedObsProd?.ingredientesRemovidos) ? matchedObsProd.ingredientesRemovidos : [],
+              ingredientesRemovidos: resolvedRemovedForItem,
               nombre: itemNombre,
               cantidad: kitchenQty,
               cantidadFacturada: qty,

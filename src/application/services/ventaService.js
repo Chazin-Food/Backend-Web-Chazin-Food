@@ -25,6 +25,13 @@ const {
   restoreInsumoFefo
 } = require('../../infrastructure/utils/stockFefoUtils');
 const { invalidateNamespaces } = require('../../infrastructure/utils/apiCache');
+const {
+  normalizeInsumoText,
+  doesTermMatchInsumo,
+  extractRemovedIngredientSignals,
+  isInsumoRemovedByObservations,
+  analyzeKitchenObservation
+} = require('../../infrastructure/utils/observationInsumoUtils');
 
 let lastWompiExpirationSweepMs = 0;
 const WOMPI_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -178,116 +185,26 @@ function convertUnits(amount, fromUnit, toUnit, insumoObj = null) {
 }
 
 function normalizeTextForMatch(str) {
-  return String(str || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return normalizeInsumoText(str);
 }
 
-function extractRemovedIngredients(detailItem, obsProdItem) {
-  const removedNames = new Set();
-  const removedIds = new Set();
-
-  const collectFromList = (list) => {
-    if (!Array.isArray(list)) return;
-    for (const entry of list) {
-      if (entry === null || entry === undefined) continue;
-      if (typeof entry === 'number' || (typeof entry === 'string' && /^\d+$/.test(entry.trim()))) {
-        removedIds.add(Number(entry));
-      } else if (typeof entry === 'string') {
-        const cleaned = normalizeTextForMatch(entry.replace(/^sin\s+/i, ''));
-        if (cleaned) removedNames.add(cleaned);
-      } else if (typeof entry === 'object') {
-        const idCandidate = entry.idInsumo ?? entry.insumoId ?? entry.id;
-        if (idCandidate !== undefined && idCandidate !== null && /^\d+$/.test(String(idCandidate))) {
-          removedIds.add(Number(idCandidate));
-        }
-        const nameCandidate = entry.nombre || entry.name || entry.insumoNombre;
-        if (nameCandidate) {
-          const cleaned = normalizeTextForMatch(String(nameCandidate).replace(/^sin\s+/i, ''));
-          if (cleaned) removedNames.add(cleaned);
-        }
-      }
-    }
-  };
-
-  const collectFromPersonalizaciones = (persObj) => {
-    if (!persObj || typeof persObj !== 'object' || Array.isArray(persObj)) return;
-    for (const [k, val] of Object.entries(persObj)) {
-      if (val === false || val === 0 || val === 'false') {
-        if (/^\d+$/.test(String(k).trim())) {
-          removedIds.add(Number(k));
-        } else {
-          const cleaned = normalizeTextForMatch(String(k).replace(/^sin\s+/i, ''));
-          if (cleaned) removedNames.add(cleaned);
-        }
-      }
-    }
-  };
-
-  const parseSinTokensFromText = (rawText) => {
-    if (!rawText || typeof rawText !== 'string') return;
-    let textToParse = rawText;
-    if (rawText.trim().startsWith('{')) {
-      try {
-        const parsed = JSON.parse(rawText);
-        collectFromList(parsed.ingredientesRemovidos || parsed.removedIngredients || parsed.sinIngredientes);
-        collectFromPersonalizaciones(parsed.personalizaciones);
-        textToParse = [parsed.observaciones, parsed.observacion, parsed.nota, parsed.especificaciones]
-          .filter(Boolean)
-          .join(' | ');
-      } catch (e) {
-        // continuar con texto plano
-      }
-    }
-
-    const segments = textToParse.split(/[,•|;\n]+/);
-    for (const seg of segments) {
-      const matches = seg.matchAll(/\bsin\s+([^,•|;\n()]+)/gi);
-      for (const m of matches) {
-        const candidate = normalizeTextForMatch(m[1]);
-        if (!candidate || candidate === 'azucar' || candidate.startsWith('azucar ')) continue;
-        removedNames.add(candidate);
-      }
-    }
-  };
-
-  for (const src of [detailItem, obsProdItem]) {
-    if (!src || typeof src !== 'object') continue;
-    collectFromList(src.ingredientesRemovidos || src.removedIngredients || src.sinIngredientes);
-    collectFromPersonalizaciones(src.personalizaciones);
-    parseSinTokensFromText(src.observaciones);
-    parseSinTokensFromText(src.observacion);
-    parseSinTokensFromText(src.nota);
-    parseSinTokensFromText(src.especificaciones);
-  }
-
-  return { removedNames: Array.from(removedNames), removedIds };
+function extractRemovedIngredients(detailItem, obsProdItem, orderObsObj = null, dishInsumos = []) {
+  return extractRemovedIngredientSignals({
+    detailItem,
+    obsProdItem,
+    orderObsObj,
+    dishInsumos
+  });
 }
 
-function isInsumoRemovedByMiseEnPlace(insumo, detailItem, obsProdItem) {
-  if (!insumo) return false;
-  const { removedNames, removedIds } = extractRemovedIngredients(detailItem, obsProdItem);
-
-  const insumoId = Number(insumo.idInsumo || insumo.id);
-  if (insumoId && removedIds.has(insumoId)) {
-    return true;
-  }
-
-  const normInsumoName = normalizeTextForMatch(insumo.nombre);
-  if (!normInsumoName || removedNames.length === 0) return false;
-
-  for (const rem of removedNames) {
-    if (!rem) continue;
-    if (normInsumoName === rem) return true;
-    if (rem.length >= 3 && (normInsumoName.includes(rem) || rem.includes(normInsumoName))) {
-      return true;
-    }
-  }
-
-  return false;
+function isInsumoRemovedByMiseEnPlace(insumo, detailItem, obsProdItem, orderObsObj = null, productContext = null, dishInsumos = []) {
+  return isInsumoRemovedByObservations(insumo, {
+    detailItem,
+    obsProdItem,
+    orderObsObj,
+    productContext,
+    dishInsumos
+  });
 }
 
 function extractCleanSpecifications(raw) {
@@ -2111,6 +2028,7 @@ class VentaService {
             recipeUnit: 'und',
             multiplierQty: safeDetalleQty,
             sourceType: 'PRODUCTO_DIRECTO',
+            detailIdx,
             productName: prodDisplayName,
             productId: targetProductId,
             detailItem: d,
@@ -2150,7 +2068,9 @@ class VentaService {
                 recipeUnit: 'und',
                 multiplierQty: childQty,
                 sourceType: 'COMBO_DIRECTO',
+                detailIdx,
                 productName: prodDisplayName,
+                childProductName: childProd?.nombre || prodDisplayName,
                 productId: targetProductId,
                 detailItem: d,
                 obsProdItem,
@@ -2169,11 +2089,13 @@ class VentaService {
                     recipeUnit: det.unidadMedida || 'und',
                     multiplierQty: childQty,
                     sourceType: 'COMBO_RECETA',
+                    detailIdx,
                     productName: prodDisplayName,
+                    childProductName: childProd?.nombre || prodDisplayName,
                     productId: targetProductId,
                     detailItem: d,
                     obsProdItem,
-                    checkMiseEnPlace: false,
+                    checkMiseEnPlace: true,
                     trazabilidadTipo: 'CONSUMO_VENTA',
                     trazabilidadDetalleFn: (qtyDesc, unit, _insName, ventaId) =>
                       `Consumo de ${qtyDesc.toFixed(2)} ${unit} por Venta #${ventaId} (Combo: ${prodDisplayName} -> Prod #${childProdId})`
@@ -2193,6 +2115,7 @@ class VentaService {
                 recipeUnit: det.unidadMedida || 'und',
                 multiplierQty: safeDetalleQty,
                 sourceType: 'RECETA',
+                detailIdx,
                 productName: prodDisplayName,
                 productId: recipeResult.targetProductId || targetProductId,
                 detailItem: d,
@@ -2244,6 +2167,7 @@ class VentaService {
         }
 
         preparedDetails.push({
+          detailIdx,
           d,
           obsProdItem,
           chosenVarianteId,
@@ -2286,9 +2210,75 @@ class VentaService {
         }
       }
 
+      // Mapear los insumos reales de BD por cada ítem del pedido para validación dinámica y exclusión Mise & Place
+      const dishInsumosByDetailIdx = new Map();
+      const allOrderRecipeInsumos = [];
+      for (const dm of allDemands) {
+        if (!dm.checkMiseEnPlace) continue;
+        const insumo = lockedInsumosMap.get(dm.idInsumo) || null;
+        if (!insumo) continue;
+        const dishEntry = {
+          idInsumo: Number(insumo.idInsumo),
+          nombre: insumo.nombre,
+          dishName: dm.childProductName || dm.productName
+        };
+        if (dm.detailIdx !== undefined) {
+          if (!dishInsumosByDetailIdx.has(dm.detailIdx)) {
+            dishInsumosByDetailIdx.set(dm.detailIdx, []);
+          }
+          dishInsumosByDetailIdx.get(dm.detailIdx).push(dishEntry);
+        }
+        allOrderRecipeInsumos.push(dishEntry);
+      }
+
+      // Validación en servidor de observaciones en pedidos online: impide insumos inexistentes, esenciales o texto basura
+      if (!isStaff && !esDevolucion) {
+        const orderSpecText = String(obsObj.especificaciones || '').trim();
+        if (orderSpecText) {
+          const orderObsValidation = analyzeKitchenObservation(orderSpecText, allOrderRecipeInsumos, {
+            scope: 'order',
+            insumosLoaded: true
+          });
+          if (!orderObsValidation.isValid) {
+            const err = new Error(orderObsValidation.errorMessage);
+            err.statusCode = 400;
+            err.code = 'INVALID_OBSERVATION';
+            throw err;
+          }
+        }
+
+        for (const item of preparedDetails) {
+          const rawItemObs = [
+            item.d?.observacion,
+            item.obsProdItem?.observaciones,
+            item.d?.observaciones
+          ]
+            .map((v) => (typeof v === 'string' ? v.trim() : ''))
+            .find((v) => v && v.toLowerCase() !== String(item.prodDisplayName || '').toLowerCase());
+          if (!rawItemObs) continue;
+
+          const itemInsumos = dishInsumosByDetailIdx.get(item.detailIdx) || [];
+          const isDrinkItem = /gaseosa|bebida|coca|pepsi|postob|sprite|quatro|cuatro|agua|jugo/i.test(
+            String(item.prodDisplayName || '')
+          );
+          const itemValidation = analyzeKitchenObservation(rawItemObs, itemInsumos, {
+            scope: 'item',
+            isDrink: isDrinkItem,
+            insumosLoaded: true
+          });
+          if (!itemValidation.isValid) {
+            const err = new Error(`Observación inválida en "${item.prodDisplayName}": ${itemValidation.errorMessage}`);
+            err.statusCode = 400;
+            err.code = 'INVALID_OBSERVATION';
+            throw err;
+          }
+        }
+      }
+
       // Filtrar Mise & Place ("Sin ...") y agregar la demanda total por insumo de todo el pedido
       const activeDemands = [];
       const aggregatedByInsumo = new Map();
+      const resolvedRemovedByDetailIdx = new Map();
 
       for (const dm of allDemands) {
         const insumo = lockedInsumosMap.get(dm.idInsumo) || null;
@@ -2308,8 +2298,31 @@ class VentaService {
           continue;
         }
 
-        // Respetar Mise & Place: si el cliente quitó este ingrediente ("Sin ..."), no bloquea la venta ni se descuenta de inventario
-        if (dm.checkMiseEnPlace && isInsumoRemovedByMiseEnPlace(insumo, dm.detailItem, dm.obsProdItem)) {
+        // Respetar Mise & Place: si el cliente quitó este ingrediente ("Sin ..." en ítem o en observaciones del pedido),
+        // no bloquea la venta, no se descuenta de inventario FEFO y queda registrado para la comanda de cocina.
+        const dishInsumosForItem =
+          dm.detailIdx !== undefined ? (dishInsumosByDetailIdx.get(dm.detailIdx) || []) : [];
+        if (
+          dm.checkMiseEnPlace &&
+          isInsumoRemovedByMiseEnPlace(
+            insumo,
+            dm.detailItem,
+            dm.obsProdItem,
+            obsObj,
+            dm.childProductName || dm.productName,
+            dishInsumosForItem
+          )
+        ) {
+          if (dm.detailIdx !== undefined) {
+            if (!resolvedRemovedByDetailIdx.has(dm.detailIdx)) {
+              resolvedRemovedByDetailIdx.set(dm.detailIdx, []);
+            }
+            const list = resolvedRemovedByDetailIdx.get(dm.detailIdx);
+            const normName = normalizeInsumoText(insumo.nombre);
+            if (!list.some((n) => normalizeInsumoText(n) === normName)) {
+              list.push(insumo.nombre);
+            }
+          }
           continue;
         }
 
@@ -2420,6 +2433,38 @@ class VentaService {
         }
       }
 
+      // Sincronizar los insumos reales omitidos (desde observaciones del ítem o del pedido) en obsObj.productos
+      // para que cocina, comanda e historial muestren exactamente qué ingredientes no se deben usar ni descontar
+      if (resolvedRemovedByDetailIdx.size > 0 && Array.isArray(obsObj.productos)) {
+        for (const [dIdx, resolvedNames] of resolvedRemovedByDetailIdx.entries()) {
+          const targetObsProd = obsObj.productos[dIdx];
+          if (!targetObsProd || !Array.isArray(resolvedNames) || resolvedNames.length === 0) continue;
+          const merged = [];
+          const seenNorm = new Set();
+          const existingList = Array.isArray(targetObsProd.ingredientesRemovidos)
+            ? targetObsProd.ingredientesRemovidos
+            : [];
+          for (const name of resolvedNames) {
+            const cleanName = String(name || '').trim();
+            const norm = normalizeInsumoText(cleanName);
+            if (!cleanName || !norm || seenNorm.has(norm)) continue;
+            seenNorm.add(norm);
+            merged.push(cleanName);
+          }
+          for (const name of existingList) {
+            const cleanName = String(name || '').trim();
+            const norm = normalizeInsumoText(cleanName);
+            if (!cleanName || !norm || seenNorm.has(norm)) continue;
+            if (merged.some((canonical) => doesTermMatchInsumo(cleanName, canonical))) continue;
+            seenNorm.add(norm);
+            merged.push(cleanName);
+          }
+          targetObsProd.ingredientesRemovidos = merged;
+        }
+      }
+
+      const finalObsStr = JSON.stringify(obsObj);
+
       // Crear la venta y sus detalles dentro de la transacción ya validada
       const createdVenta = await Venta.create({
         idCliente: finalClienteId,
@@ -2430,14 +2475,14 @@ class VentaService {
         descuentoAplicado: finalDescuento,
         total: finalTotal,
         estadoEntrega: finalEstadoEntrega,
-        observaciones: obsStr,
+        observaciones: finalObsStr,
         estadoAprobacion: finalEstadoAprobacion,
         origen: origenVenta,
         tiempoEstimadoEntrega: upperEstadoEntrega === 'ENTREGADO' ? 'Entregado' : tiempoEstimadoEntregaVenta
       }, { transaction: t });
 
       for (const item of preparedDetails) {
-        const { d, obsProdItem, chosenVarianteId, prodDisplayName, pricedDetail, safeDetalleQty, normalizedAdiciones } = item;
+        const { detailIdx, d, obsProdItem, chosenVarianteId, prodDisplayName, pricedDetail, safeDetalleQty, normalizedAdiciones } = item;
         if (!chosenVarianteId) continue;
 
         const obsCandidates = [
@@ -2448,9 +2493,22 @@ class VentaService {
         ]
           .map(v => (typeof v === 'string' ? v.trim() : ''))
           .filter(Boolean);
-        const customNote = obsCandidates.find(
+        let customNote = obsCandidates.find(
           c => c.toLowerCase() !== prodDisplayName.toLowerCase()
         ) || obsCandidates[0] || prodDisplayName || null;
+
+        const resolvedForDetail = resolvedRemovedByDetailIdx.get(detailIdx) || [];
+        if (resolvedForDetail.length > 0) {
+          const normBaseNote = normalizeInsumoText(customNote === prodDisplayName ? '' : customNote);
+          const missingLabels = resolvedForDetail
+            .filter((name) => !normBaseNote.includes(normalizeInsumoText(name)))
+            .map((name) => `Sin ${name}`);
+          if (missingLabels.length > 0) {
+            customNote = customNote && customNote !== prodDisplayName
+              ? `${customNote} • ${missingLabels.join(', ')}`
+              : missingLabels.join(', ');
+          }
+        }
 
         const safeDetalleUnit = esDevolucion ? 0 : (pricedDetail ? pricedDetail.precioUnitario : 0);
         const safeDetalleSub = esDevolucion ? 0 : Math.round(safeDetalleUnit * safeDetalleQty);
@@ -2722,7 +2780,7 @@ class VentaService {
 
             if (recipeResult.directInsumoId) {
               const insumo = await Insumo.findByPk(recipeResult.directInsumoId);
-              if (insumo && !isInsumoNoStockControl(insumo) && !isInsumoRemovedByMiseEnPlace(insumo, d, obsProdItem)) {
+              if (insumo && !isInsumoNoStockControl(insumo) && !isInsumoRemovedByMiseEnPlace(insumo, d, obsProdItem, obsData, prodRow?.nombre || obsProdItem?.nombre)) {
                 await restoreInsumoFefo(insumo, itemQty, {
                   lotesConsumidos: consumePoolForRestore(insumo.idInsumo, itemQty),
                   LoteInsumoModel: LoteInsumo,
@@ -2744,6 +2802,7 @@ class VentaService {
                 const childQty = Number(ci.cantidad || 1) * itemQty;
                 if (!childProdId || !(childQty > 0)) continue;
                 try {
+                  const childProdRow = await Product.findByPk(childProdId).catch(() => null);
                   const childRecipe = await VentaService.resolveRecipeOrInsumoForDetail({ idProducto: childProdId, cantidad: childQty }, null, childProdId);
                   if (childRecipe.directInsumoId) {
                     const insumoChild = await Insumo.findByPk(childRecipe.directInsumoId);
@@ -2761,6 +2820,9 @@ class VentaService {
                       if (cantPorPlato > 0 && det.idInsumo) {
                         const insumo = await Insumo.findByPk(det.idInsumo);
                         if (insumo && !isInsumoNoStockControl(insumo)) {
+                          if (isInsumoRemovedByMiseEnPlace(insumo, d, obsProdItem, obsData, childProdRow?.nombre || prodRow?.nombre || obsProdItem?.nombre)) {
+                            continue;
+                          }
                           const insumoUnit = insumo.unidadMedida || recipeUnit;
                           const cantConvertida = convertUnits(cantPorPlato, recipeUnit, insumoUnit, insumo);
                           const qtyRest = cantConvertida * childQty;
@@ -2784,7 +2846,7 @@ class VentaService {
                 if (cantPorPlato > 0 && det.idInsumo) {
                   const insumo = await Insumo.findByPk(det.idInsumo);
                   if (insumo && !isInsumoNoStockControl(insumo)) {
-                    if (isInsumoRemovedByMiseEnPlace(insumo, d, obsProdItem)) {
+                    if (isInsumoRemovedByMiseEnPlace(insumo, d, obsProdItem, obsData, prodRow?.nombre || obsProdItem?.nombre)) {
                       continue;
                     }
                     const insumoUnit = insumo.unidadMedida || recipeUnit;
@@ -3979,10 +4041,12 @@ class VentaService {
                     recipeUnit: det.unidadMedida || 'und',
                     multiplierQty: childQty,
                     sourceType: 'COMBO_RECETA',
+                    addedIdx: preparedDetails.length,
                     productName: prodDisplayName,
+                    childProductName: childProd?.nombre || prodDisplayName,
                     detailItem: d,
                     obsProdItem: d,
-                    checkMiseEnPlace: false,
+                    checkMiseEnPlace: true,
                     trazabilidadTipo: 'CONSUMO_VENTA',
                     trazabilidadDetalleFn: (qtyDesc, unit, _insName, ventaId) =>
                       `Adición a Venta #${ventaId} (Combo ${prodDisplayName}): ${qtyDesc.toFixed(2)} ${unit}`
@@ -4002,6 +4066,7 @@ class VentaService {
                 recipeUnit: det.unidadMedida || 'und',
                 multiplierQty: safeDetalleQty,
                 sourceType: 'RECETA',
+                addedIdx: preparedDetails.length,
                 productName: prodDisplayName,
                 detailItem: d,
                 obsProdItem: d,
@@ -4078,6 +4143,7 @@ class VentaService {
 
       const activeDemands = [];
       const aggregatedByInsumo = new Map();
+      const resolvedRemovedByAddedIdx = new Map();
       for (const dm of allDemands) {
         const insumo = lockedInsumosMap.get(dm.idInsumo) || null;
         if (!insumo) {
@@ -4085,7 +4151,21 @@ class VentaService {
           err.statusCode = 409;
           throw err;
         }
-        if (dm.checkMiseEnPlace && isInsumoRemovedByMiseEnPlace(insumo, dm.detailItem, dm.obsProdItem)) continue;
+        if (
+          dm.checkMiseEnPlace &&
+          isInsumoRemovedByMiseEnPlace(insumo, dm.detailItem, dm.obsProdItem, obsObj, dm.childProductName || dm.productName)
+        ) {
+          if (dm.addedIdx !== undefined) {
+            if (!resolvedRemovedByAddedIdx.has(dm.addedIdx)) {
+              resolvedRemovedByAddedIdx.set(dm.addedIdx, []);
+            }
+            const list = resolvedRemovedByAddedIdx.get(dm.addedIdx);
+            if (!list.some((n) => normalizeInsumoText(n) === normalizeInsumoText(insumo.nombre))) {
+              list.push(insumo.nombre);
+            }
+          }
+          continue;
+        }
 
         const insumoUnit = insumo.unidadMedida || dm.recipeUnit || 'und';
         let cantPorUnidad;
@@ -4130,11 +4210,24 @@ class VentaService {
 
       // Crear los nuevos detalles relacionales y formatear los ítems agregados para obsObj.productos
       const newlyFormattedObsProducts = [];
-      for (const item of preparedDetails) {
+      for (let prepIdx = 0; prepIdx < preparedDetails.length; prepIdx++) {
+        const item = preparedDetails[prepIdx];
         const { d, chosenVarianteId, prodId, prodDisplayName, pricedDetail, safeDetalleQty } = item;
         const customNote = String(d.observacion || d.observaciones || d.nota || '').trim();
         const safeDetalleUnit = pricedDetail.precioUnitario;
         const safeDetalleSub = Math.round(safeDetalleUnit * safeDetalleQty);
+        const mergedAddedRemoved = [];
+        const seenAddedRem = new Set();
+        for (const r of [
+          ...(Array.isArray(d.ingredientesRemovidos) ? d.ingredientesRemovidos : []),
+          ...(resolvedRemovedByAddedIdx.get(prepIdx) || [])
+        ]) {
+          const cleanR = String(r || '').trim();
+          const normR = normalizeInsumoText(cleanR);
+          if (!cleanR || !normR || seenAddedRem.has(normR)) continue;
+          seenAddedRem.add(normR);
+          mergedAddedRemoved.push(cleanR);
+        }
 
         if (chosenVarianteId) {
           const createdDetalle = await DetalleVentaProducto.create({
@@ -4168,7 +4261,7 @@ class VentaService {
           precioUnitario: safeDetalleUnit,
           total: pricedDetail.subtotal,
           observaciones: customNote,
-          ingredientesRemovidos: Array.isArray(d.ingredientesRemovidos) ? d.ingredientesRemovidos : [],
+          ingredientesRemovidos: mergedAddedRemoved,
           adiciones: pricedDetail.adiciones,
           agregadoPostCreacion: true
         });
