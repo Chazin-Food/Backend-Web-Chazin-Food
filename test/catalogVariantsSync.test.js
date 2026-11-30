@@ -24,9 +24,9 @@ test('NEW_BASE_INSUMOS y NEW_PREPARED_INSUMOS definen insumos #49-#56 completos 
   }
 });
 
-test('DRINK_PRODUCT_VARIANTS cubre todas las bebidas y precios superiores para tamaños 1.5L y 2.5L', () => {
+test('DRINK_PRODUCT_VARIANTS cubre todas las bebidas con variantes (sin Agua 600ml) y precios superiores para 1.5L/2.5L', () => {
   const drinkIds = DRINK_PRODUCT_VARIANTS.map((d) => d.idProducto).sort((a, b) => a - b);
-  assert.deepEqual(drinkIds, [8, 9, 10, 11, 12, 13, 14, 16, 38, 39]);
+  assert.deepEqual(drinkIds, [8, 9, 11, 12, 13, 14, 16, 38, 39]);
 
   for (const spec of DRINK_PRODUCT_VARIANTS) {
     assert.ok(spec.variants.length >= 1);

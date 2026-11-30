@@ -201,3 +201,85 @@ test('ventasReportMetrics cuadra 100 hamburguesas vendidas menos 4 devueltas con
   assert.equal(onlyReturned.kpis.totalVentasCount, 1);
   assert.equal(onlyReturned.devolucionesAplicadas.length, 1);
 });
+
+test('DashboardService.getStats y getVentasChart descuentan reembolsos aprobados y soportan rango de fechas exacto', async (t) => {
+  const models = require('../src/persistence/models');
+  const DashboardService = require('../src/application/services/dashboardService');
+
+  const origVentaFindAll = models.Venta.findAll;
+  const origDevFindAll = models.Devolucion.findAll;
+  const origCompraFindAll = models.Compra.findAll;
+  const origClienteFindAll = models.Cliente.findAll;
+  const origUserCount = models.User.count;
+  const origProdCount = models.Product.count;
+  const origCriticos = DashboardService._getInsumosStockCritico;
+
+  models.Venta.findAll = async () => [
+    {
+      idVenta: 501,
+      idCliente: 1,
+      fechaVenta: '2026-05-10T18:00:00.000Z',
+      total: 100000,
+      estadoEntrega: 'ENTREGADO',
+      estadoAprobacion: 'APROBADO',
+      observaciones: null
+    },
+    {
+      idVenta: 502,
+      idCliente: 2,
+      fechaVenta: '2026-05-12T18:00:00.000Z',
+      total: 50000,
+      estadoEntrega: 'ENTREGADO',
+      estadoAprobacion: 'APROBADO',
+      observaciones: null
+    }
+  ];
+  models.Devolucion.findAll = async () => [
+    { idDevolucion: 1, idVenta: 501, tipoResolucion: 'Devolución de dinero', valorDevuelto: 20000, estado: 'COMPLETADA' },
+    { idDevolucion: 2, idVenta: 502, tipoResolucion: 'Cambio de producto', valorDevuelto: 15000, estado: 'APROBADA' }
+  ];
+  models.Compra.findAll = async () => [
+    { fechaCompra: '2026-05-11T15:00:00.000Z', total: 30000, subtotal: 30000, estado: 'COMPLETADA' }
+  ];
+  models.Cliente.findAll = async () => [];
+  models.User.count = async () => 5;
+  models.Product.count = async () => 12;
+  DashboardService._getInsumosStockCritico = async () => [];
+
+  t.after(() => {
+    models.Venta.findAll = origVentaFindAll;
+    models.Devolucion.findAll = origDevFindAll;
+    models.Compra.findAll = origCompraFindAll;
+    models.Cliente.findAll = origClienteFindAll;
+    models.User.count = origUserCount;
+    models.Product.count = origProdCount;
+    DashboardService._getInsumosStockCritico = origCriticos;
+  });
+
+  const stats = await DashboardService.getStats({
+    periodo: 'personalizado',
+    startDate: '2026-05-10',
+    endDate: '2026-05-12'
+  });
+  assert.equal(stats.ventasBrutasPeriodo, 150000);
+  assert.equal(stats.reembolsosPeriodo, 20000);
+  assert.equal(stats.ventasTotal, 130000);
+  assert.equal(stats.ventasNetasPeriodo, 130000);
+  assert.equal(stats.totalVentasBrutasGlobal, 150000);
+  assert.equal(stats.totalReembolsosGlobal, 20000);
+  assert.equal(stats.totalVentasGlobal, 130000);
+  assert.equal(stats.utilidadBrutaPeriodo, 100000); // 130k neto - 30k compras
+
+  const chart = await DashboardService.getVentasChart({
+    periodo: 'personalizado',
+    startDate: '2026-05-10',
+    endDate: '2026-05-12'
+  });
+  assert.equal(chart.length, 3);
+  assert.equal(chart[0].mes, '10/05');
+  assert.equal(chart[0].ventas, 80000); // 100k - 20k reembolso
+  assert.equal(chart[1].mes, '11/05');
+  assert.equal(chart[1].compras, 30000);
+  assert.equal(chart[2].mes, '12/05');
+  assert.equal(chart[2].ventas, 50000);
+});

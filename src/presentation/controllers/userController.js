@@ -51,7 +51,7 @@ const updateUser = async (req, res, next) => {
       }
       payload = sanitized;
     }
-    const updatedUser = await UserService.updateUser(req.params.id, payload);
+    const updatedUser = await UserService.updateUser(req.params.id, payload, req.user);
     res.json(updatedUser);
   } catch (error) {
     if (error.statusCode) res.status(error.statusCode);
@@ -108,7 +108,7 @@ const changeUserPassword = async (req, res, next) => {
     const updatedUser = await UserService.updateUser(req.params.id, {
       contrasena: newPass,
       notificarEmail: notificarEmail !== undefined ? notificarEmail : notificarCambios
-    });
+    }, req.user);
     res.json(updatedUser);
   } catch (error) {
     if (error.statusCode) res.status(error.statusCode);

@@ -20,6 +20,29 @@ function getCleanDireccion(raw) {
   return raw;
 }
 
+function isProtectedAdminRoleId(roleId) {
+  return Number(roleId) === 1;
+}
+
+async function isProtectedAdminRole(roleId) {
+  if (isProtectedAdminRoleId(roleId)) return true;
+  const numId = Number(roleId);
+  if (!Number.isFinite(numId) || numId <= 0 || !Role || typeof Role.findByPk !== 'function') return false;
+  try {
+    const role = await Role.findByPk(numId);
+    const nom = String(role?.nombre || '').trim().toLowerCase();
+    return nom === 'administrador' || nom === 'admin';
+  } catch {
+    return false;
+  }
+}
+
+function isInactiveEstadoValue(estado) {
+  if (estado === undefined || estado === null || estado === '') return false;
+  const norm = String(estado).trim().toUpperCase();
+  return norm === 'INACTIVO' || norm === '0' || norm === 'FALSE';
+}
+
 class UserService {
   static async getAllUsers(filterObj = {}) {
     const { isPaginated, page, limit, offset } = parsePaginationParams(filterObj, { defaultLimit: 5, maxLimit: 100 });
@@ -177,6 +200,12 @@ class UserService {
     const cleanDoc = sanitizeDocumento(documento || numeroDocumento || '', targetTipoDoc);
     const finalRolId = idRol || rol_id || 4;
 
+    if (await isProtectedAdminRole(finalRolId)) {
+      const error = new Error('No está permitido asignar el rol Administrador al crear usuarios. El rol Administrador es protegido del sistema.');
+      error.statusCode = 403;
+      throw error;
+    }
+
     if (!cleanNom || !finalEmail) {
       const error = new Error('Nombre y correo son requeridos');
       error.statusCode = 400;
@@ -256,11 +285,45 @@ class UserService {
     return this.getUserById(user.idUsuario);
   }
 
-  static async updateUser(id, userData) {
+  static async updateUser(id, userData, actorUser = null) {
     const user = await User.findByPk(id);
     if (!user) {
       const error = new Error('Usuario no encontrado');
       error.statusCode = 404;
+      throw error;
+    }
+
+    const targetIsAdmin = await isProtectedAdminRole(user.idRol);
+    const actorId = actorUser ? Number(actorUser.id || actorUser.idUsuario || 0) : null;
+    const isSelfUpdate = actorId !== null && actorId === Number(user.idUsuario);
+
+    if (targetIsAdmin && actorUser && !isSelfUpdate) {
+      const error = new Error('La cuenta Administrador principal está protegida y no puede ser editada por terceros desde Gestión de Usuarios.');
+      error.statusCode = 403;
+      throw error;
+    }
+
+    const rawRequestedRol = userData.idRol !== undefined && userData.idRol !== null && userData.idRol !== ''
+      ? userData.idRol
+      : (userData.rol_id !== undefined && userData.rol_id !== null && userData.rol_id !== '' ? userData.rol_id : null);
+
+    if (rawRequestedRol !== null) {
+      const requestedIsAdmin = await isProtectedAdminRole(rawRequestedRol);
+      if (!targetIsAdmin && requestedIsAdmin) {
+        const error = new Error('No está permitido asignar el rol Administrador a otros usuarios.');
+        error.statusCode = 403;
+        throw error;
+      }
+      if (targetIsAdmin && Number(rawRequestedRol) !== Number(user.idRol)) {
+        const error = new Error('No está permitido cambiar el rol de la cuenta Administrador del sistema.');
+        error.statusCode = 403;
+        throw error;
+      }
+    }
+
+    if (targetIsAdmin && isInactiveEstadoValue(userData.estado)) {
+      const error = new Error('No está permitido inactivar la cuenta Administrador del sistema.');
+      error.statusCode = 403;
       throw error;
     }
 
@@ -449,7 +512,14 @@ class UserService {
       throw error;
     }
 
-    user.estado = estado || (user.estado === 'ACTIVO' ? 'INACTIVO' : 'ACTIVO');
+    const nextEstado = estado || (user.estado === 'ACTIVO' ? 'INACTIVO' : 'ACTIVO');
+    if (await isProtectedAdminRole(user.idRol) && isInactiveEstadoValue(nextEstado)) {
+      const error = new Error('No está permitido inactivar la cuenta Administrador del sistema.');
+      error.statusCode = 403;
+      throw error;
+    }
+
+    user.estado = nextEstado;
     await user.save();
     if (user.estado !== 'ACTIVO') {
       revokeAllUserTokens(id);
@@ -462,6 +532,12 @@ class UserService {
     if (!user) {
       const error = new Error('Usuario no encontrado');
       error.statusCode = 404;
+      throw error;
+    }
+
+    if (await isProtectedAdminRole(user.idRol)) {
+      const error = new Error('La cuenta Administrador del sistema está protegida y no puede eliminarse.');
+      error.statusCode = 403;
       throw error;
     }
 

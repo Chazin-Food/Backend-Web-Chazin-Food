@@ -380,6 +380,7 @@ test('InsumoService valida stockMinimo, stockMaximo y stock inicial en creación
 
   const origTx = database.sequelize.transaction;
   const origFindOne = models.Insumo.findOne;
+  const origPrepFindOne = models.InsumoPreparado ? models.InsumoPreparado.findOne : null;
   const origCreate = models.Insumo.create;
   const origFindByPk = models.Insumo.findByPk;
   const origCatFindByPk = models.CategoriaInsumo.findByPk;
@@ -391,6 +392,7 @@ test('InsumoService valida stockMinimo, stockMaximo y stock inicial en creación
     rollback: async () => {}
   });
   models.Insumo.findOne = async () => null;
+  if (models.InsumoPreparado) models.InsumoPreparado.findOne = async () => null;
   models.CategoriaInsumo.findByPk = async () => ({ idCategoriaInsumo: 1, estado: 1, nombre: 'Base' });
   let createdInsumo = null;
   models.Insumo.create = async (p) => {
@@ -403,6 +405,7 @@ test('InsumoService valida stockMinimo, stockMaximo y stock inicial en creación
   t.after(() => {
     database.sequelize.transaction = origTx;
     models.Insumo.findOne = origFindOne;
+    if (models.InsumoPreparado) models.InsumoPreparado.findOne = origPrepFindOne;
     models.Insumo.create = origCreate;
     models.Insumo.findByPk = origFindByPk;
     models.CategoriaInsumo.findByPk = origCatFindByPk;
@@ -449,7 +452,7 @@ test('InsumoService valida stockMinimo, stockMaximo y stock inicial en creación
     (err) => err.statusCode === 400 && /no puede superar el stock máximo/i.test(err.message)
   );
 
-  // Creación válida
+  // Creación válida (el stock inicial en catálogo siempre inicia en 0; solo ingresa por Compras)
   const valid = await InsumoService.create({
     nombre: 'Queso Cheddar',
     idCategoriaInsumo: 1,
@@ -457,7 +460,7 @@ test('InsumoService valida stockMinimo, stockMaximo y stock inicial en creación
     stockMinimo: 5,
     stockMaximo: 80
   });
-  assert.equal(valid.stock, 20);
+  assert.equal(valid.stock, 0);
   assert.equal(valid.stockMinimo, 5);
   assert.equal(valid.stockMaximo, 80);
 

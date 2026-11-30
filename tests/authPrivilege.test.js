@@ -169,8 +169,68 @@ async function runAsyncTests() {
     Permiso.findOrCreate = origFindOrCreate;
   }
 
+  // ── Protección de rol Administrador en UserService (P0.1) ──
+  const { User, Role } = require('../src/persistence/models');
+  const UserService = require('../src/application/services/userService');
+  const origUserFindByPk = User.findByPk;
+  const origRoleFindByPk = Role.findByPk;
+
+  try {
+    Role.findByPk = async (id) => ({
+      idRol: Number(id),
+      nombre: Number(id) === 1 ? 'Administrador' : Number(id) === 2 ? 'Cocinero' : 'Vendedor'
+    });
+    User.findByPk = async (id) => {
+      if (Number(id) === 1) {
+        return { idUsuario: 1, idRol: 1, nombre: 'Admin Principal', email: 'admin@chazinfood.com', estado: 'ACTIVO' };
+      }
+      if (Number(id) === 10) {
+        return { idUsuario: 10, idRol: 3, nombre: 'Vendedor Demo', email: 'vendedor@chazinfood.com', estado: 'ACTIVO' };
+      }
+      return null;
+    };
+
+    await assert.rejects(
+      () => UserService.createUser({ nombre: 'Nuevo', email: 'nuevo@chazinfood.com', idRol: 1 }),
+      (err) => err && err.statusCode === 403
+    );
+    await assert.rejects(
+      () => UserService.updateUser(10, { idRol: 1 }, { id: 1, idUsuario: 1 }),
+      (err) => err && err.statusCode === 403
+    );
+    await assert.rejects(
+      () => UserService.updateUser(1, { idRol: 3 }, { id: 1, idUsuario: 1 }),
+      (err) => err && err.statusCode === 403
+    );
+    await assert.rejects(
+      () => UserService.updateUser(1, { estado: 'INACTIVO' }, { id: 1, idUsuario: 1 }),
+      (err) => err && err.statusCode === 403
+    );
+    await assert.rejects(
+      () => UserService.updateUser(1, { nombre: 'Tercero' }, { id: 10, idUsuario: 10 }),
+      (err) => err && err.statusCode === 403
+    );
+    await assert.rejects(
+      () => UserService.toggleStatus(1, 'INACTIVO'),
+      (err) => err && err.statusCode === 403
+    );
+    await assert.rejects(
+      () => UserService.deleteUser(1),
+      (err) => err && err.statusCode === 403
+    );
+    console.log('  ✓ 8. UserService bloquea asignar idRol=1, editar por terceros, degradar, inactivar o eliminar cuenta Administrador (HTTP 403)');
+    passed++;
+  } catch (err) {
+    console.error('  ✗ 8. Protección de cuenta Administrador en UserService');
+    console.error(err);
+    process.exitCode = 1;
+  } finally {
+    User.findByPk = origUserFindByPk;
+    Role.findByPk = origRoleFindByPk;
+  }
+
   if (!process.exitCode) {
-    console.log(`\n✅ ${passed}/${passed} pruebas de authMiddleware y RoleService pasaron correctamente.`);
+    console.log(`\n✅ ${passed}/${passed} pruebas de authMiddleware, RoleService y UserService pasaron correctamente.`);
   }
 }
 

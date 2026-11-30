@@ -149,12 +149,12 @@ function convertUnits(amount, fromUnit, toUnit, insumoObj = null) {
 
   if (from === to) return Number(amount);
 
-  const isKg = (u) => u.includes('kg') || u.includes('kilo');
-  const isGr = (u) => u.includes('gr') || u.includes('gram');
-  const isMg = (u) => u.includes('mg') || u.includes('miligram');
+  const isKg = (u) => u === 'kg' || u.includes('kg') || u.includes('kilo');
+  const isMg = (u) => u === 'mg' || u.includes('mg') || u.includes('miligram');
+  const isGr = (u) => u === 'g' || u === 'g.' || u.includes('gr') || u.includes('gram');
   const isLb = (u) => u === 'lb' || u.includes('libra') || u.includes('(lb)');
-  const isLt = (u) => u.includes('lt') || u.includes('litro');
-  const isMl = (u) => u.includes('ml') || u.includes('mililitro') || u.includes('cc');
+  const isMl = (u) => u === 'ml' || u.includes('ml') || u.includes('mililitro') || u.includes('cc');
+  const isLt = (u) => u === 'l' || u === 'l.' || u.includes('lt') || u.includes('litro');
   const isPaq = (u) => u.includes('paq');
   const isUnd = (u) => u.includes('und') || u === 'ud' || u.includes('unidad') || u.includes('porc');
 
@@ -164,11 +164,11 @@ function convertUnits(amount, fromUnit, toUnit, insumoObj = null) {
     return Number(amount) / size;
   }
 
-  // Peso con base en gramos
+  // Peso con base en gramos (evaluar kg y mg antes que gr para evitar falsos positivos en 'kilogramo'/'miligramo')
   const weightToGr = (u) => {
     if (isKg(u)) return 1000;
-    if (isGr(u)) return 1;
     if (isMg(u)) return 0.001;
+    if (isGr(u)) return 1;
     if (isLb(u)) return 453.592;
     return null;
   };
@@ -178,8 +178,17 @@ function convertUnits(amount, fromUnit, toUnit, insumoObj = null) {
     return (Number(amount) * fromW) / toW;
   }
 
-  if (isLt(from) && isMl(to)) return Number(amount) * 1000;
-  if (isMl(from) && isLt(to)) return Number(amount) / 1000;
+  // Volumen (evaluar ml antes que lt para evitar falsos positivos en 'mililitro')
+  const volToMl = (u) => {
+    if (isMl(u)) return 1;
+    if (isLt(u)) return 1000;
+    return null;
+  };
+  const fromV = volToMl(from);
+  const toV = volToMl(to);
+  if (fromV && toV) {
+    return (Number(amount) * fromV) / toV;
+  }
 
   return Number(amount);
 }
@@ -2748,12 +2757,12 @@ class VentaService {
 
             const recipeResult = await VentaService.resolveRecipeOrInsumoForDetail(d, d.idVariante, prodId);
             const itemQty = Number(d.cantidad || 1);
+            const prodRow = prodId ? await ProdModel.findByPk(prodId).catch(() => null) : null;
 
             // Detectar si el producto corresponde a un Combo (igual que al descontar en create)
             let comboItems = [];
             if (!recipeResult.directInsumoId && (!recipeResult.ficha || !Array.isArray(recipeResult.ficha.detalles) || recipeResult.ficha.detalles.length === 0) && prodId) {
               try {
-                const prodRow = await ProdModel.findByPk(prodId);
                 if (prodRow) {
                   let cfg = prodRow.configuracionCombo;
                   if (typeof cfg === 'string') {

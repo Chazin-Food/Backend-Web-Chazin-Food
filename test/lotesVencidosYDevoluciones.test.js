@@ -5,7 +5,7 @@ const InsumoService = require('../src/application/services/insumoService');
 const DevolucionService = require('../src/application/services/devolucionService');
 const VentaService = require('../src/application/services/ventaService');
 
-test('isLoteExpiredByDateOrState detecta vencimiento por fecha <= hoy y respeta VENCIDO vs AGOTADO', () => {
+test('isLoteExpiredByDateOrState detecta vencimiento estricto (< hoy, vigente hasta fin del día) y respeta VENCIDO vs AGOTADO', () => {
   const today = '2026-11-13';
 
   assert.equal(
@@ -14,7 +14,7 @@ test('isLoteExpiredByDateOrState detecta vencimiento por fecha <= hoy y respeta 
   );
   assert.equal(
     InsumoService.isLoteExpiredByDateOrState({ estado: 'DISPONIBLE', fechaVencimiento: '2026-11-13' }, today),
-    true
+    false
   );
   assert.equal(
     InsumoService.isLoteExpiredByDateOrState({ estado: 'DISPONIBLE', fechaVencimiento: '2026-11-14' }, today),

@@ -404,10 +404,19 @@ test('CategoryService.updateCategory habilita e inhabilita categorias de insumo 
   Insumo.count = async () => 3;
 
   try {
+    // Regla vigente: no se permite inactivar una categoría mientras tenga insumos asociados
+    await assert.rejects(
+      () => CategoryService.updateCategory(7, { estado: 'Inactivo' }),
+      (err) => err.statusCode === 400 && /insumos asociados/i.test(err.message)
+    );
+    assert.equal(mockCat.estado, 1);
+
+    // Sin insumos asociados: permite inactivar y volver a habilitar
+    Insumo.count = async () => 0;
     const disabled = await CategoryService.updateCategory(7, { estado: 'Inactivo' });
     assert.equal(mockCat.estado, 0);
     assert.equal(disabled.estado, 'Inactivo');
-    assert.equal(disabled.cantidad, 3);
+    assert.equal(disabled.cantidad, 0);
 
     const enabled = await CategoryService.updateCategory(7, { estado: 'Activo' });
     assert.equal(mockCat.estado, 1);

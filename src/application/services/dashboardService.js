@@ -63,6 +63,37 @@ function isValidCompletedOrApprovedSale(v) {
   return true;
 }
 
+function buildRefundMapByVenta(devoluciones = []) {
+  const map = new Map();
+  for (const d of (Array.isArray(devoluciones) ? devoluciones : [])) {
+    const vid = Number(d?.idVenta || 0);
+    if (!vid) continue;
+    const est = String(d?.estado || '').toUpperCase().trim();
+    if (est !== 'APROBADA' && est !== 'COMPLETADA') continue;
+    const tipo = String(d?.tipoResolucion || '').toLowerCase();
+    if (!tipo.includes('dinero')) continue;
+    const val = Math.max(0, parseFloat(d?.valorDevuelto || 0));
+    if (val <= 0) continue;
+    map.set(vid, (map.get(vid) || 0) + val);
+  }
+  return map;
+}
+
+function getSaleRefundAmount(venta, refundMap) {
+  if (!venta || !refundMap || refundMap.size === 0) return 0;
+  const vid = Number(venta.idVenta || 0);
+  if (!vid) return 0;
+  const gross = Math.max(0, parseFloat(venta.total || 0));
+  const rawRefund = refundMap.get(vid) || 0;
+  return Math.min(gross, rawRefund);
+}
+
+function getSaleNetAmount(venta, refundMap) {
+  const gross = Math.max(0, parseFloat(venta?.total || 0));
+  const refund = getSaleRefundAmount(venta, refundMap);
+  return Math.max(0, gross - refund);
+}
+
 function isRegisteredNonStaffClient(c) {
   if (!c) return false;
   const dirLower = String(c.direccion || '').toLowerCase();
@@ -156,11 +187,18 @@ class DashboardService {
         periodo
       } = range;
 
-      const [todasVentas, todasCompras, rawClientes, usuariosTotal, usuariosActivos, criticosList, productosTotal] = await Promise.all([
+      const [todasVentas, todasDevoluciones, todasCompras, rawClientes, usuariosTotal, usuariosActivos, criticosList, productosTotal] = await Promise.all([
         Venta.findAll({
-          attributes: ['idCliente', 'fechaVenta', 'total', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
+          attributes: ['idVenta', 'idCliente', 'fechaVenta', 'total', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
           raw: true
         }).catch(() => []),
+        Devolucion && typeof Devolucion.findAll === 'function'
+          ? Devolucion.findAll({
+              where: { estado: { [Op.in]: ['APROBADA', 'COMPLETADA'] } },
+              attributes: ['idDevolucion', 'idVenta', 'tipoResolucion', 'valorDevuelto', 'estado'],
+              raw: true
+            }).catch(() => [])
+          : Promise.resolve([]),
         Compra.findAll({
           attributes: ['fechaCompra', 'total', 'estado'],
           raw: true
@@ -190,9 +228,12 @@ class DashboardService {
       const insumosBajoStock = criticosList.length;
 
       const ventasValidas = todasVentas.filter(isValidCompletedOrApprovedSale);
+      const refundMap = buildRefundMapByVenta(todasDevoluciones);
 
-      // Total Global acumulado de todas las ventas no anuladas de la empresa
-      const totalVentasGlobal = ventasValidas.reduce((sum, v) => sum + parseFloat(v.total || 0), 0);
+      // Total Global acumulado (Bruto - Reembolsos aprobados = Neto real, consistente con VentasReportesView)
+      const totalVentasBrutasGlobal = ventasValidas.reduce((sum, v) => sum + parseFloat(v.total || 0), 0);
+      const totalReembolsosGlobal = ventasValidas.reduce((sum, v) => sum + getSaleRefundAmount(v, refundMap), 0);
+      const totalVentasGlobal = Math.max(0, totalVentasBrutasGlobal - totalReembolsosGlobal);
 
       // Ventas filtradas estrictamente por el periodo seleccionado en Colombia
       let pedidosPeriodo = ventasValidas;
@@ -205,11 +246,16 @@ class DashboardService {
         });
       }
 
-      const totalVentasPeriodo = pedidosPeriodo.reduce((sum, v) => sum + parseFloat(v.total || 0), 0);
+      const ventasBrutasPeriodo = pedidosPeriodo.reduce((sum, v) => sum + parseFloat(v.total || 0), 0);
+      const reembolsosPeriodo = pedidosPeriodo.reduce((sum, v) => sum + getSaleRefundAmount(v, refundMap), 0);
+      const totalVentasPeriodo = Math.max(0, ventasBrutasPeriodo - reembolsosPeriodo);
+      const pedidosPeriodoIds = new Set(pedidosPeriodo.map(v => Number(v.idVenta || 0)).filter(Boolean));
+      const devolucionesAprobadasPeriodo = (Array.isArray(todasDevoluciones) ? todasDevoluciones : [])
+        .filter(d => pedidosPeriodoIds.has(Number(d?.idVenta || 0))).length;
       const pedidosTotal = pedidosPeriodo.length;
       const ticketPromedio = pedidosTotal > 0 ? Math.round(totalVentasPeriodo / pedidosTotal) : 0;
 
-      // Compras válidas del período y margen operativo real
+      // Compras válidas del período y margen operativo real (sobre ingresos netos descontando reembolsos)
       const comprasValidas = (Array.isArray(todasCompras) ? todasCompras : []).filter((c) => {
         const st = String(c?.estado || '').toUpperCase().trim();
         return st !== 'CANCELADA' && st !== 'ANULADA';
@@ -249,9 +295,9 @@ class DashboardService {
           return !isNaN(d.getTime()) && d >= prevStart && d <= prevEnd;
         });
 
-        const curTotal = refCurrentList.reduce((sum, v) => sum + parseFloat(v.total || 0), 0);
+        const curTotal = refCurrentList.reduce((sum, v) => sum + getSaleNetAmount(v, refundMap), 0);
         const curCount = refCurrentList.length;
-        const prevTotal = refPrevList.reduce((sum, v) => sum + parseFloat(v.total || 0), 0);
+        const prevTotal = refPrevList.reduce((sum, v) => sum + getSaleNetAmount(v, refundMap), 0);
         const prevCount = refPrevList.length;
         const curTicket = curCount > 0 ? curTotal / curCount : 0;
         const prevTicket = prevCount > 0 ? prevTotal / prevCount : 0;
@@ -309,7 +355,13 @@ class DashboardService {
 
       return {
         totalVentasGlobal: Math.round(totalVentasGlobal),
+        totalVentasBrutasGlobal: Math.round(totalVentasBrutasGlobal),
+        totalReembolsosGlobal: Math.round(totalReembolsosGlobal),
         ventasTotal: Math.round(totalVentasPeriodo),
+        ventasBrutasPeriodo: Math.round(ventasBrutasPeriodo),
+        reembolsosPeriodo: Math.round(reembolsosPeriodo),
+        ventasNetasPeriodo: Math.round(totalVentasPeriodo),
+        devolucionesAprobadasPeriodo,
         ventasMesActual: Math.round(totalVentasPeriodo),
         ventasVariacion,
         labelVariacion,
@@ -356,7 +408,7 @@ class DashboardService {
   static async getVentasChart(filtro = {}) {
     try {
       const mesesNombres = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
-      const { year, currentYear, month, todayISO, periodo } = parseDateRange(filtro);
+      const { year, currentYear, month, todayISO, periodo, startDate: customStart, endDate: customEnd } = parseDateRange(filtro);
       const pad2 = (n) => String(n).padStart(2, '0');
       const monthRangeMs = (y, m1) => {
         const last = getDaysInMonth(y, m1);
@@ -366,11 +418,20 @@ class DashboardService {
         };
       };
 
+      const devolucionesConfirmadas = (Devolucion && typeof Devolucion.findAll === 'function')
+        ? await Devolucion.findAll({
+            where: { estado: { [Op.in]: ['APROBADA', 'COMPLETADA'] } },
+            attributes: ['idVenta', 'tipoResolucion', 'valorDevuelto', 'estado'],
+            raw: true
+          }).catch(() => [])
+        : [];
+      const refundMap = buildRefundMapByVenta(devolucionesConfirmadas);
+
       if (periodo === 'todos' || periodo === 'historico' || periodo === 'all') {
         const [ventasAllRaw, comprasAll] = await Promise.all([
           Venta.findAll({
             where: { estadoEntrega: { [Op.ne]: 'CANCELADO' } },
-            attributes: ['fechaVenta', 'total', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
+            attributes: ['idVenta', 'fechaVenta', 'total', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
             raw: true
           }).catch(() => []),
           Compra.findAll({
@@ -390,7 +451,7 @@ class DashboardService {
           if (!v.fechaVenta) return;
           const y = getColombiaYear(v.fechaVenta);
           if (!yearMap.has(y)) yearMap.set(y, { mes: String(y), ventas: 0, compras: 0 });
-          yearMap.get(y).ventas += Math.round(parseFloat(v.total || 0));
+          yearMap.get(y).ventas += Math.round(getSaleNetAmount(v, refundMap));
         });
 
         comprasAll.forEach(c => {
@@ -479,6 +540,78 @@ class DashboardService {
           const { startMs, endMs } = monthRangeMs(my.year, my.month);
           buckets.push({ mes: mesesNombres[my.month - 1], startMs, endMs, ventas: 0, compras: 0 });
         }
+      } else if (periodo === 'personalizado' && (customStart || customEnd)) {
+        const startIso = customStart ? getColombiaDateISO(customStart) : addDaysColombiaISO(getColombiaDateISO(customEnd), -6);
+        const endIso = customEnd ? getColombiaDateISO(customEnd) : todayISO;
+        const safeStartIso = startIso <= endIso ? startIso : endIso;
+        const safeEndIso = startIso <= endIso ? endIso : startIso;
+        const spanDays = Math.max(1, (diffCalendarDaysColombia(safeEndIso, safeStartIso) ?? 0) + 1);
+
+        if (spanDays === 1) {
+          exclusiveUpperBounds = true;
+          const horas = [
+            { label: "08:00", startHour: 0, endHour: 8 },
+            { label: "12:00", startHour: 8, endHour: 12 },
+            { label: "15:00", startHour: 12, endHour: 15 },
+            { label: "18:00", startHour: 15, endHour: 18 },
+            { label: "21:00", startHour: 18, endHour: 21 },
+            { label: "23:59", startHour: 21, endHour: 24 }
+          ];
+          for (const h of horas) {
+            const start = new Date(`${safeStartIso}T${pad2(h.startHour)}:00:00.000${COLOMBIA_OFFSET}`);
+            const end = h.endHour === 24
+              ? colombiaEndOfDay(safeStartIso)
+              : new Date(`${safeStartIso}T${pad2(h.endHour)}:00:00.000${COLOMBIA_OFFSET}`);
+            buckets.push({ mes: h.label, startMs: start.getTime(), endMs: end.getTime(), ventas: 0, compras: 0 });
+          }
+        } else if (spanDays <= 31) {
+          for (let i = 0; i < spanDays; i++) {
+            const dIso = addDaysColombiaISO(safeStartIso, i);
+            const start = colombiaStartOfDay(dIso);
+            const end = colombiaEndOfDay(dIso);
+            const dParts = getColombiaParts(start);
+            buckets.push({
+              mes: `${pad2(dParts.day)}/${pad2(dParts.month)}`,
+              startMs: start.getTime(),
+              endMs: end.getTime(),
+              ventas: 0,
+              compras: 0
+            });
+          }
+        } else if (spanDays <= 180) {
+          for (let offset = 0; offset < spanDays; offset += 7) {
+            const chunkStartIso = addDaysColombiaISO(safeStartIso, offset);
+            const chunkEndOffset = Math.min(spanDays - 1, offset + 6);
+            const chunkEndIso = addDaysColombiaISO(safeStartIso, chunkEndOffset);
+            const sp = getColombiaParts(colombiaStartOfDay(chunkStartIso));
+            const ep = getColombiaParts(colombiaEndOfDay(chunkEndIso));
+            buckets.push({
+              mes: `${pad2(sp.day)}/${pad2(sp.month)}-${pad2(ep.day)}/${pad2(ep.month)}`,
+              startMs: colombiaStartOfDay(chunkStartIso).getTime(),
+              endMs: colombiaEndOfDay(chunkEndIso).getTime(),
+              ventas: 0,
+              compras: 0
+            });
+          }
+        } else {
+          const sp = getColombiaParts(colombiaStartOfDay(safeStartIso));
+          const ep = getColombiaParts(colombiaEndOfDay(safeEndIso));
+          let curY = sp.year;
+          let curM = sp.month;
+          while (curY < ep.year || (curY === ep.year && curM <= ep.month)) {
+            const { startMs, endMs } = monthRangeMs(curY, curM);
+            buckets.push({
+              mes: `${mesesNombres[curM - 1]} ${String(curY).slice(-2)}`,
+              startMs: Math.max(startMs, colombiaStartOfDay(safeStartIso).getTime()),
+              endMs: Math.min(endMs, colombiaEndOfDay(safeEndIso).getTime()),
+              ventas: 0,
+              compras: 0
+            });
+            const nextMY = shiftMonthYear(curY, curM, 1);
+            curY = nextMY.year;
+            curM = nextMY.month;
+          }
+        }
       } else {
         const chartYear = (periodo === 'ano_anterior' || periodo === 'año anterior' || periodo === 'ano anterior')
           ? (year - 1)
@@ -500,7 +633,7 @@ class DashboardService {
             fechaVenta: { [Op.between]: [rangeStart, rangeEnd] },
             estadoEntrega: { [Op.ne]: 'CANCELADO' }
           },
-          attributes: ['fechaVenta', 'total', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
+          attributes: ['idVenta', 'fechaVenta', 'total', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
           raw: true
         }).catch(() => []),
         Compra.findAll({
@@ -525,7 +658,7 @@ class DashboardService {
         if (!v.fechaVenta) continue;
         const ts = new Date(v.fechaVenta).getTime();
         if (isNaN(ts)) continue;
-        const monto = parseFloat(v.total || 0);
+        const monto = getSaleNetAmount(v, refundMap);
         for (let idx = 0; idx < buckets.length; idx++) {
           if (matchesBucket(ts, buckets[idx], idx)) {
             buckets[idx].ventas += monto;
