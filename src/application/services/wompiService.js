@@ -82,29 +82,72 @@ class WompiService {
   }
 
   static async calcularSubtotalServidor(pedidoData) {
+    const { Op } = require('sequelize');
     const { Variante, Product, Insumo, Evento } = require('../../persistence/models');
+    const { resolveBestEventUnitPrice } = require('../../infrastructure/utils/eventPricingUtils');
     const items = pedidoData.detalles || pedidoData.items || pedidoData.productos || [];
     if (!Array.isArray(items) || items.length === 0) return null;
 
+    const MAX_ITEM_QTY = 1000;
+    const varIds = new Set();
+    const prodIds = new Set();
+    const adIds = new Set();
+
+    for (const it of items) {
+      const cantidad = Math.floor(Number(it.cantidad || 0));
+      if (!Number.isFinite(cantidad) || cantidad < 1 || cantidad > MAX_ITEM_QTY) return null;
+      const reqVarId = !it.esVarianteBase ? (it.idVariante || it.varianteId) : null;
+      if (reqVarId && Number.isFinite(Number(reqVarId))) varIds.add(Number(reqVarId));
+      const pid = it.idProducto || it.productoId || null;
+      if (pid && Number.isFinite(Number(pid))) prodIds.add(Number(pid));
+      if (Array.isArray(it.adiciones)) {
+        for (const ad of it.adiciones) {
+          const adId = typeof ad === 'object' ? (ad.idAdicion || ad.idInsumo || ad.id) : ad;
+          if (adId && Number.isFinite(Number(adId))) adIds.add(Number(adId));
+        }
+      }
+    }
+
     const hoy = getColombiaDateISO();
-    const eventosActivos = await Evento.findAll({ where: { estado: 1 } }).catch(() => []);
+    const [eventosActivos, variantesRows, productosRows, insumosRows] = await Promise.all([
+      Evento.findAll({ where: { estado: 1 } }).catch(() => []),
+      varIds.size > 0 ? Variante.findAll({ where: { idVariante: { [Op.in]: [...varIds] } } }).catch(() => []) : Promise.resolve([]),
+      prodIds.size > 0 ? Product.findAll({ where: { idProducto: { [Op.in]: [...prodIds] } } }).catch(() => []) : Promise.resolve([]),
+      adIds.size > 0 ? Insumo.findAll({ where: { idInsumo: { [Op.in]: [...adIds] } } }).catch(() => []) : Promise.resolve([])
+    ]);
+
     const eventosVigentes = eventosActivos.filter(e => {
       const inicioISO = extractDateOnlyISO(e.fechaInicio);
       const finISO = extractDateOnlyISO(e.fechaFin);
       return (!inicioISO || inicioISO <= hoy) && (!finISO || finISO >= hoy);
     });
 
+    const varianteMap = new Map(variantesRows.map((v) => [Number(v.idVariante), v]));
+    const productoMap = new Map(productosRows.map((p) => [Number(p.idProducto), p]));
+    const insumoMap = new Map(insumosRows.map((ins) => [Number(ins.idInsumo), ins]));
+
+    // Cargar productos faltantes referenciados solo vía idVariante
+    const extraProdIds = new Set();
+    for (const v of variantesRows) {
+      if (v.idProducto && !productoMap.has(Number(v.idProducto))) {
+        extraProdIds.add(Number(v.idProducto));
+      }
+    }
+    if (extraProdIds.size > 0) {
+      const extraProds = await Product.findAll({ where: { idProducto: { [Op.in]: [...extraProdIds] } } }).catch(() => []);
+      extraProds.forEach((p) => productoMap.set(Number(p.idProducto), p));
+    }
+
     let subtotal = 0;
     for (const it of items) {
       const cantidad = Math.floor(Number(it.cantidad || 0));
-      if (!Number.isFinite(cantidad) || cantidad < 1 || cantidad > 100) return null;
       let precioBase = null;
-      let idProducto = it.idProducto || null;
+      let idProducto = it.idProducto || it.productoId || null;
       let precioVariante = null;
 
       const reqVarId = !it.esVarianteBase ? (it.idVariante || it.varianteId) : null;
       if (reqVarId) {
-        const variante = await Variante.findByPk(reqVarId).catch(() => null);
+        const variante = varianteMap.get(Number(reqVarId)) || null;
         if (variante) {
           const isDummyBase = String(variante.nombre || '').toLowerCase().includes('- base');
           if (!isDummyBase && Number(variante.estado) === 0) {
@@ -120,7 +163,7 @@ class WompiService {
       }
       let prodBasePrice = null;
       if (idProducto) {
-        const producto = await Product.findByPk(idProducto).catch(() => null);
+        const producto = productoMap.get(Number(idProducto)) || null;
         if (producto) {
           prodBasePrice = Number(producto.precio || 0);
           precioBase = precioVariante !== null ? precioVariante : prodBasePrice;
@@ -130,7 +173,6 @@ class WompiService {
       }
       if (precioBase === null || !(precioBase > 0)) return null;
 
-      const { resolveBestEventUnitPrice } = require('../../infrastructure/utils/eventPricingUtils');
       const precioUnitario = resolveBestEventUnitPrice({
         eventosVigentes,
         idProducto,
@@ -144,7 +186,7 @@ class WompiService {
           const adId = typeof ad === 'object' ? (ad.idAdicion || ad.idInsumo || ad.id) : ad;
           const adCant = typeof ad === 'object' ? Math.max(1, Math.floor(Number(ad.cantidad || 1))) : 1;
           if (!adId) continue;
-          const insumoAd = await Insumo.findByPk(adId).catch(() => null);
+          const insumoAd = insumoMap.get(Number(adId)) || null;
           if (insumoAd) adicionesTotal += Number(insumoAd.precioAdicion || 0) * adCant;
         }
       }

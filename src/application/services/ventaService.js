@@ -1466,8 +1466,8 @@ class VentaService {
 
     for (const it of rawDetails) {
       const itQty = Math.floor(Number(it.cantidad !== undefined ? it.cantidad : 1));
-      if (!Number.isFinite(itQty) || itQty < 1 || itQty > 100) {
-        const error = new Error('La cantidad de cada producto debe ser un entero entre 1 y 100.');
+      if (!Number.isFinite(itQty) || itQty < 1 || itQty > 1000) {
+        const error = new Error('La cantidad de cada producto debe ser un entero entre 1 y 1000.');
         error.statusCode = 400;
         throw error;
       }
@@ -2146,6 +2146,65 @@ class VentaService {
           throw err;
         }
 
+        // Validar y descontar también las bebidas incluidas elegidas en combos (bebidasDelCombo)
+        const comboDrinksChosen = Array.isArray(d.bebidasDelCombo) ? d.bebidasDelCombo : [];
+        if (!esDevolucion && comboDrinksChosen.length > 0) {
+          for (const cd of comboDrinksChosen) {
+            const cdProdId = Number(cd?.idProducto || cd?.id || 0);
+            const cdQty = Math.max(0, Math.floor(Number(cd?.cantidad || 0)));
+            if (!cdProdId || cdQty <= 0) continue;
+            const cdProd = await Product.findByPk(cdProdId, { transaction: t }).catch(() => null);
+            const cdRecipe = await VentaService.resolveRecipeOrInsumoForDetail(
+              { idProducto: cdProdId, cantidad: cdQty, nombre: cdProd?.nombre || cd?.nombre },
+              null,
+              cdProdId,
+              { transaction: t }
+            );
+            if (cdRecipe.directInsumoId) {
+              allDemands.push({
+                idInsumo: Number(cdRecipe.directInsumoId),
+                rawCantidad: 1,
+                recipeUnit: 'und',
+                multiplierQty: cdQty,
+                sourceType: 'COMBO_BEBIDA',
+                detailIdx,
+                productName: prodDisplayName,
+                childProductName: cdProd?.nombre || cd?.nombre || prodDisplayName,
+                productId: cdProdId,
+                detailItem: d,
+                obsProdItem,
+                checkMiseEnPlace: false,
+                trazabilidadTipo: 'CONSUMO_VENTA',
+                trazabilidadDetalleFn: (qtyDesc, unit, insName, ventaId) =>
+                  `Consumo de ${qtyDesc.toFixed(2)} ${unit} por Venta #${ventaId} (Bebida incluida Combo: ${prodDisplayName} -> ${insName})`
+              });
+            } else if (cdRecipe.ficha && Array.isArray(cdRecipe.ficha.detalles)) {
+              for (const det of cdRecipe.ficha.detalles) {
+                const cantPorBebida = Number(det.cantidad || 0);
+                if (cantPorBebida > 0 && det.idInsumo) {
+                  allDemands.push({
+                    idInsumo: Number(det.idInsumo),
+                    rawCantidad: cantPorBebida,
+                    recipeUnit: det.unidadMedida || 'und',
+                    multiplierQty: cdQty,
+                    sourceType: 'COMBO_BEBIDA',
+                    detailIdx,
+                    productName: prodDisplayName,
+                    childProductName: cdProd?.nombre || cd?.nombre || prodDisplayName,
+                    productId: cdProdId,
+                    detailItem: d,
+                    obsProdItem,
+                    checkMiseEnPlace: false,
+                    trazabilidadTipo: 'CONSUMO_VENTA',
+                    trazabilidadDetalleFn: (qtyDesc, unit, insName, ventaId) =>
+                      `Consumo de ${qtyDesc.toFixed(2)} ${unit} por Venta #${ventaId} (Bebida incluida Combo: ${prodDisplayName} -> ${insName})`
+                  });
+                }
+              }
+            }
+          }
+        }
+
         // Recolectar adiciones solicitadas para este detalle
         const adicList = d.idAdiciones || d.adiciones || [];
         const normalizedAdiciones = [];
@@ -2472,7 +2531,24 @@ class VentaService {
         }
       }
 
-      const finalObsStr = JSON.stringify(obsObj);
+      let finalObsStr = JSON.stringify(obsObj);
+      if (Buffer.byteLength(finalObsStr, 'utf8') > 60000 && Array.isArray(obsObj.productos)) {
+        // Compactar campos verbosos en pedidos masivos para no superar el límite TEXT (64 KB) en MySQL/TiDB
+        obsObj.productos = obsObj.productos.map((p) => ({
+          idProducto: p.idProducto,
+          idVariante: p.idVariante,
+          esVarianteBase: p.esVarianteBase,
+          varianteNombre: p.varianteNombre,
+          nombre: p.nombre,
+          cantidad: p.cantidad,
+          precioUnitario: p.precioUnitario,
+          total: p.total,
+          ...(Array.isArray(p.adiciones) && p.adiciones.length > 0 ? { adiciones: p.adiciones } : {}),
+          ...(Array.isArray(p.ingredientesRemovidos) && p.ingredientesRemovidos.length > 0 ? { ingredientesRemovidos: p.ingredientesRemovidos } : {}),
+          ...(p.observaciones ? { observaciones: String(p.observaciones).slice(0, 180) } : {})
+        }));
+        finalObsStr = JSON.stringify(obsObj);
+      }
 
       // Crear la venta y sus detalles dentro de la transacción ya validada
       const createdVenta = await Venta.create({
@@ -2522,13 +2598,17 @@ class VentaService {
         const safeDetalleUnit = esDevolucion ? 0 : (pricedDetail ? pricedDetail.precioUnitario : 0);
         const safeDetalleSub = esDevolucion ? 0 : Math.round(safeDetalleUnit * safeDetalleQty);
 
+        const safeCustomNote = typeof customNote === 'string' && customNote.length > 255
+          ? `${customNote.slice(0, 252)}...`
+          : customNote;
+
         const createdDetalle = await DetalleVentaProducto.create({
           idVenta: createdVenta.idVenta,
           idVariante: chosenVarianteId,
           cantidad: safeDetalleQty,
           precioUnitario: safeDetalleUnit,
           subtotal: safeDetalleSub,
-          observaciones: customNote
+          observaciones: safeCustomNote
         }, { transaction: t });
 
         for (const { adId, adCantidad } of normalizedAdiciones) {
@@ -3784,8 +3864,8 @@ class VentaService {
 
     for (const it of rawDetails) {
       const itQty = Math.floor(Number(it.cantidad !== undefined ? it.cantidad : 1));
-      if (!Number.isFinite(itQty) || itQty < 1 || itQty > 100) {
-        const err = new Error('La cantidad de cada producto debe ser un entero entre 1 y 100.');
+      if (!Number.isFinite(itQty) || itQty < 1 || itQty > 1000) {
+        const err = new Error('La cantidad de cada producto debe ser un entero entre 1 y 1000.');
         err.statusCode = 400;
         throw err;
       }
