@@ -32,6 +32,10 @@ const {
   isInsumoRemovedByObservations,
   analyzeKitchenObservation
 } = require('../../infrastructure/utils/observationInsumoUtils');
+const {
+  sanitizeChazinBrandName,
+  isDrinkInsumoOrProduct
+} = require('../../infrastructure/utils/brandAndDrinkUtils');
 
 let lastWompiExpirationSweepMs = 0;
 const WOMPI_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -1972,9 +1976,15 @@ class VentaService {
         const prodRow = targetProductId
           ? await Product.findByPk(targetProductId, { transaction: t }).catch(() => null)
           : null;
-        const prodDisplayName = String(prodRow?.nombre || d.nombre || obsProdItem?.nombre || 'Producto').trim();
+        const prodDisplayName = sanitizeChazinBrandName(
+          String(prodRow?.nombre || d.nombre || obsProdItem?.nombre || 'Producto').trim()
+        );
         const pricedDetail = serverPricedMap.get(d);
         const safeDetalleQty = pricedDetail ? pricedDetail.cantidad : Math.max(1, Math.floor(Number(d.cantidad || 1)));
+        const comboDrinksChosen = Array.isArray(d.bebidasDelCombo) ? d.bebidasDelCombo : [];
+        const hasExplicitComboDrinks = comboDrinksChosen.some(
+          (cd) => Number(cd?.idProducto || cd?.id || 0) > 0 && Math.floor(Number(cd?.cantidad || 0)) > 0
+        );
 
         if (!esDevolucion) {
           if (prodRow && (Number(prodRow.eliminado) === 1 || Number(prodRow.estado) === 0)) {
@@ -2055,8 +2065,17 @@ class VentaService {
             if (!childProdId || !(childQty > 0)) continue;
 
             const childProd = await Product.findByPk(childProdId, { transaction: t }).catch(() => null);
+            const cleanChildName = sanitizeChazinBrandName(childProd?.nombre || ci.nombre || '');
+            // Si el cliente eligió explícitamente sus bebidas del combo (`bebidasDelCombo`),
+            // omitir el componente de bebida plantilla del combo para no descontar doble.
+            if (
+              hasExplicitComboDrinks &&
+              isDrinkInsumoOrProduct({ idProducto: childProdId, nombre: cleanChildName })
+            ) {
+              continue;
+            }
             if (!esDevolucion && childProd && (Number(childProd.eliminado) === 1 || Number(childProd.estado) === 0)) {
-              const err = new Error(`No se puede completar la venta: el combo "${prodDisplayName}" incluye "${childProd.nombre}", que no está disponible.`);
+              const err = new Error(`No se puede completar la venta: el combo "${prodDisplayName}" incluye "${cleanChildName}", que no está disponible.`);
               err.statusCode = 409;
               err.code = 'PRODUCT_UNAVAILABLE';
               err.productosAgotados = [{ idProducto: targetProductId, nombre: prodDisplayName, motivo: 'COMPONENTE_COMBO_INACTIVO' }];
@@ -2064,7 +2083,7 @@ class VentaService {
             }
 
             const childRecipe = await VentaService.resolveRecipeOrInsumoForDetail(
-              { idProducto: childProdId, cantidad: childQty, nombre: childProd?.nombre },
+              { idProducto: childProdId, cantidad: childQty, nombre: cleanChildName },
               null,
               childProdId,
               { transaction: t }
@@ -2079,7 +2098,7 @@ class VentaService {
                 sourceType: 'COMBO_DIRECTO',
                 detailIdx,
                 productName: prodDisplayName,
-                childProductName: childProd?.nombre || prodDisplayName,
+                childProductName: cleanChildName || prodDisplayName,
                 productId: targetProductId,
                 detailItem: d,
                 obsProdItem,
@@ -2100,7 +2119,7 @@ class VentaService {
                     sourceType: 'COMBO_RECETA',
                     detailIdx,
                     productName: prodDisplayName,
-                    childProductName: childProd?.nombre || prodDisplayName,
+                    childProductName: cleanChildName || prodDisplayName,
                     productId: targetProductId,
                     detailItem: d,
                     obsProdItem,
@@ -2118,6 +2137,10 @@ class VentaService {
           for (const det of recipeResult.ficha.detalles) {
             const cantPorPlato = Number(det.cantidad || 0);
             if (cantPorPlato > 0 && det.idInsumo) {
+              // Evitar doble descuento de la bebida plantilla (ej. Coca-Cola 400ml #29) cuando el cliente eligió bebidasDelCombo
+              if (hasExplicitComboDrinks && isDrinkInsumoOrProduct({ idInsumo: det.idInsumo })) {
+                continue;
+              }
               allDemands.push({
                 idInsumo: Number(det.idInsumo),
                 rawCantidad: cantPorPlato,
@@ -2147,8 +2170,7 @@ class VentaService {
         }
 
         // Validar y descontar también las bebidas incluidas elegidas en combos (bebidasDelCombo)
-        const comboDrinksChosen = Array.isArray(d.bebidasDelCombo) ? d.bebidasDelCombo : [];
-        if (!esDevolucion && comboDrinksChosen.length > 0) {
+        if (!esDevolucion && hasExplicitComboDrinks) {
           for (const cd of comboDrinksChosen) {
             const cdProdId = Number(cd?.idProducto || cd?.id || 0);
             const cdQty = Math.max(0, Math.floor(Number(cd?.cantidad || 0)));
@@ -2474,9 +2496,15 @@ class VentaService {
         }
 
         if (stockConflicts.length > 0) {
-          const uniqueAffectedNames = Array.from(new Set(stockConflicts.flatMap(c => c.productos)));
-          const hasOnlyInactive = stockConflicts.every(c => c.motivo === 'INSUMO_INACTIVO');
-          const hasExpired = stockConflicts.some(c => c.motivo === 'LOTES_VENCIDOS');
+          const sanitizedConflicts = stockConflicts.map((c) => ({
+            ...c,
+            productos: Array.isArray(c.productos)
+              ? c.productos.map((n) => sanitizeChazinBrandName(n))
+              : []
+          }));
+          const uniqueAffectedNames = Array.from(new Set(sanitizedConflicts.flatMap(c => c.productos)));
+          const hasOnlyInactive = sanitizedConflicts.every(c => c.motivo === 'INSUMO_INACTIVO');
+          const hasExpired = sanitizedConflicts.some(c => c.motivo === 'LOTES_VENCIDOS');
 
           let message;
           if (uniqueAffectedNames.length === 1) {
@@ -2488,6 +2516,13 @@ class VentaService {
             } else {
               message = `No se puede completar la venta: "${targetName}" está agotado o no tiene stock vigente suficiente para la cantidad solicitada.`;
             }
+          } else if (uniqueAffectedNames.length > 6) {
+            const topInsumos = sanitizedConflicts
+              .slice(0, 5)
+              .map((c) => c.insumoNombre)
+              .filter(Boolean);
+            const extraInsumos = sanitizedConflicts.length > 5 ? ` y ${sanitizedConflicts.length - 5} más` : '';
+            message = `No se puede completar la venta: varios productos de tu carrito comparten ingredientes cuyo stock disponible se superó (${topInsumos.join(', ')}${extraInsumos}). Ajusta las cantidades para continuar.`;
           } else {
             const listStr = uniqueAffectedNames.map(n => `"${n}"`).join(', ');
             message = `No se puede completar la venta: los siguientes productos están agotados o no tienen stock vigente suficiente: ${listStr}.`;
@@ -2496,7 +2531,7 @@ class VentaService {
           const err = new Error(message);
           err.statusCode = 409;
           err.code = 'INSUFFICIENT_STOCK';
-          err.productosAgotados = stockConflicts;
+          err.productosAgotados = sanitizedConflicts;
           throw err;
         }
       }

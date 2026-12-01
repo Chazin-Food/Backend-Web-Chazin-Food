@@ -167,28 +167,49 @@ const NEW_PREPARED_INSUMOS = [
   }
 ];
 
+const DRINK_LARGE_SIZE_INSUMOS = [
+  { key: 'coca_orig_15l', nombre: 'Coca-Cola Original 1.5L', stock: 30, precioUnitario: 5200 },
+  { key: 'coca_orig_25l', nombre: 'Coca-Cola Original 2.5L', stock: 20, precioUnitario: 7800 },
+  { key: 'coca_light_15l', nombre: 'Coca-Cola Sin Azúcar / Light 1.5L', stock: 25, precioUnitario: 5200 },
+  { key: 'coca_light_25l', nombre: 'Coca-Cola Sin Azúcar / Light 2.5L', stock: 18, precioUnitario: 7800 },
+  { key: 'manzana_15l', nombre: 'Manzana Postobón 1.5L', stock: 30, precioUnitario: 5400 },
+  { key: 'manzana_25l', nombre: 'Manzana Postobón 2.5L', stock: 20, precioUnitario: 7600 },
+  { key: 'pepsi_15l', nombre: 'Pepsi Regular 1.5L', stock: 30, precioUnitario: 5400 },
+  { key: 'pepsi_25l', nombre: 'Pepsi Regular 2.5L', stock: 20, precioUnitario: 7600 },
+  { key: 'colombiana_15l', nombre: 'Gaseosa Colombiana Postobón 1.5L', stock: 30, precioUnitario: 5400 },
+  { key: 'colombiana_25l', nombre: 'Gaseosa Colombiana Postobón 2.5L', stock: 20, precioUnitario: 7600 },
+  { key: 'sprite_15l', nombre: 'Gaseosa Sprite 1.5L', stock: 25, precioUnitario: 5400 },
+  { key: 'sprite_25l', nombre: 'Gaseosa Sprite 2.5L', stock: 18, precioUnitario: 7600 },
+  { key: 'quatro_15l', nombre: 'Gaseosa Quatro Toronja 1.5L', stock: 25, precioUnitario: 5400 },
+  { key: 'quatro_25l', nombre: 'Gaseosa Quatro Toronja 2.5L', stock: 18, precioUnitario: 7600 },
+  { key: 'uva_15l', nombre: 'Gaseosa Uva Postobón 1.5L', stock: 25, precioUnitario: 5400 },
+  { key: 'uva_25l', nombre: 'Gaseosa Uva Postobón 2.5L', stock: 18, precioUnitario: 7600 },
+  { key: 'naranja_15l', nombre: 'Gaseosa Naranja Postobón 1.5L', stock: 25, precioUnitario: 5400 },
+  { key: 'naranja_25l', nombre: 'Gaseosa Naranja Postobón 2.5L', stock: 18, precioUnitario: 7600 }
+];
+
 const DRINK_PRODUCT_VARIANTS = [
   {
     idProducto: 8,
     variants: [
       { nombre: 'Sin Azúcar / Light 400ml', precio: 4500, idInsumo: 32 },
-      { nombre: 'Botella 1.5 Litros', precio: 9500, idInsumo: 29 },
-      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 29 }
+      { nombre: 'Botella 1.5 Litros', precio: 9500, idInsumo: 29, largeInsumoKey: 'coca_orig_15l' },
+      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 29, largeInsumoKey: 'coca_orig_25l' }
     ]
   },
   {
     idProducto: 16,
     variants: [
       { nombre: 'Con Azúcar 400ml', precio: 4500, idInsumo: 29 },
-      { nombre: 'Botella 1.5 Litros', precio: 9500, idInsumo: 32 },
-      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 32 }
+      { nombre: 'Botella 1.5 Litros', precio: 9500, idInsumo: 32, largeInsumoKey: 'coca_light_15l' },
+      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 32, largeInsumoKey: 'coca_light_25l' }
     ]
   },
   {
     idProducto: 9,
     variants: [
-      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 30 },
-      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 30 },
+      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 30, largeInsumoKey: 'manzana_15l' },
+      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 30, largeInsumoKey: 'manzana_25l' },
       { nombre: 'Sabor Uva 400ml', precio: 8500, idInsumo: 47 },
       { nombre: 'Sabor Naranja 400ml', precio: 8500, idInsumo: 48 },
       { nombre: 'Gaseosa Colombiana Postobón 400ml', precio: 8500, idInsumo: 35 }
@@ -197,16 +218,16 @@ const DRINK_PRODUCT_VARIANTS = [
   {
     idProducto: 11,
     variants: [
-      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 33 },
-      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 33 },
+      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 33, largeInsumoKey: 'pepsi_15l' },
+      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 33, largeInsumoKey: 'pepsi_25l' },
       { nombre: 'Sin Azúcar / Light 400ml', precio: 8500, idInsumo: 34 }
     ]
   },
   {
     idProducto: 12,
     variants: [
-      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 35 },
-      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 35 },
+      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 35, largeInsumoKey: 'colombiana_15l' },
+      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 35, largeInsumoKey: 'colombiana_25l' },
       { nombre: 'Sabor Uva 400ml', precio: 8500, idInsumo: 47 },
       { nombre: 'Sabor Naranja 400ml', precio: 8500, idInsumo: 48 },
       { nombre: 'Sabor Manzana 400ml', precio: 8500, idInsumo: 30 }
@@ -215,22 +236,22 @@ const DRINK_PRODUCT_VARIANTS = [
   {
     idProducto: 13,
     variants: [
-      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 36 },
-      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 36 }
+      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 36, largeInsumoKey: 'sprite_15l' },
+      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 36, largeInsumoKey: 'sprite_25l' }
     ]
   },
   {
     idProducto: 14,
     variants: [
-      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 37 },
-      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 37 }
+      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 37, largeInsumoKey: 'quatro_15l' },
+      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 37, largeInsumoKey: 'quatro_25l' }
     ]
   },
   {
     idProducto: 38,
     variants: [
-      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 47 },
-      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 47 },
+      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 47, largeInsumoKey: 'uva_15l' },
+      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 47, largeInsumoKey: 'uva_25l' },
       { nombre: 'Sabor Naranja 400ml', precio: 8500, idInsumo: 48 },
       { nombre: 'Sabor Manzana 400ml', precio: 8500, idInsumo: 30 },
       { nombre: 'Sabor Colombiana 400ml', precio: 8500, idInsumo: 35 }
@@ -239,8 +260,8 @@ const DRINK_PRODUCT_VARIANTS = [
   {
     idProducto: 39,
     variants: [
-      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 48 },
-      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 48 },
+      { nombre: 'Botella 1.5 Litros', precio: 10500, idInsumo: 48, largeInsumoKey: 'naranja_15l' },
+      { nombre: 'Mega Botella 2.5 Litros', precio: 13500, idInsumo: 48, largeInsumoKey: 'naranja_25l' },
       { nombre: 'Sabor Uva 400ml', precio: 8500, idInsumo: 47 },
       { nombre: 'Sabor Manzana 400ml', precio: 8500, idInsumo: 30 },
       { nombre: 'Sabor Colombiana 400ml', precio: 8500, idInsumo: 35 }
@@ -1228,6 +1249,46 @@ async function ensureCatalogVariantsAndDrinkFichas() {
       const { changed: insChanged, resolvedInsumoIdMap } = await ensureNewCatalogInsumosAndPreparados(t);
       if (insChanged) changed = true;
 
+      // 0. Asegurar insumos independientes para presentaciones 1.5L y 2.5L (stock aparte de 400ml)
+      const existingAllInsumos = await Insumo.findAll({ transaction: t });
+      const existingInsByLower = new Map(
+        existingAllInsumos.map((i) => [String(i.nombre || '').trim().toLowerCase(), i])
+      );
+      const refDrinkIns = existingAllInsumos.find((i) => Number(i.idInsumo) === 29) || null;
+      const drinkCatId = refDrinkIns?.idCategoriaInsumo || 4;
+      const resolvedLargeDrinkInsumoByKey = new Map();
+
+      for (const dSpec of DRINK_LARGE_SIZE_INSUMOS) {
+        const lowerName = dSpec.nombre.trim().toLowerCase();
+        let insRow = existingInsByLower.get(lowerName);
+        if (!insRow) {
+          insRow = await Insumo.create(
+            {
+              idCategoriaInsumo: drinkCatId,
+              nombre: dSpec.nombre,
+              unidadMedida: 'und',
+              stock: dSpec.stock,
+              stockMinimo: 6,
+              stockMaximo: 80,
+              estado: 1,
+              esAdicion: 0,
+              precioAdicion: 0,
+              porcionMinimaCantidad: 1,
+              porcionMinimaUnidad: 'und',
+              eliminado: 0,
+              precioUnitario: dSpec.precioUnitario,
+              costoPreparacion: 0,
+              idProveedor: refDrinkIns?.idProveedor || 1,
+              descripcion: `${dSpec.nombre} con inventario independiente de la presentación 400ml`
+            },
+            { transaction: t }
+          );
+          existingInsByLower.set(lowerName, insRow);
+          changed = true;
+        }
+        resolvedLargeDrinkInsumoByKey.set(dSpec.key, Number(insRow.idInsumo));
+      }
+
       const [allProducts, allInsumos] = await Promise.all([
         Product.findAll({ where: { idProducto: { [Op.ne]: 0 } }, transaction: t }),
         Insumo.findAll({ attributes: ['idInsumo', 'nombre', 'unidadMedida', 'estado'], transaction: t })
@@ -1236,7 +1297,7 @@ async function ensureCatalogVariantsAndDrinkFichas() {
       const productById = new Map(allProducts.map((p) => [Number(p.idProducto), p]));
       const validInsumoIds = new Set(allInsumos.map((i) => Number(i.idInsumo)));
 
-      // 1. Gaseosas y bebidas: precios consistentes + insumo/ficha en todas las variantes reales
+      // 1. Gaseosas y bebidas: precios consistentes + insumo/ficha independiente por presentación (400ml vs 1.5L vs 2.5L)
       for (const spec of DRINK_PRODUCT_VARIANTS) {
         const prod = productById.get(spec.idProducto);
         if (!prod || Number(prod.eliminado || 0) === 1) continue;
@@ -1247,7 +1308,10 @@ async function ensureCatalogVariantsAndDrinkFichas() {
         );
 
         for (const vSpec of spec.variants) {
-          if (!validInsumoIds.has(vSpec.idInsumo)) continue;
+          const targetInsumoId =
+            (vSpec.largeInsumoKey && resolvedLargeDrinkInsumoByKey.get(vSpec.largeInsumoKey)) ||
+            vSpec.idInsumo;
+          if (!validInsumoIds.has(targetInsumoId)) continue;
           const key = vSpec.nombre.trim().toLowerCase();
           let varRow = byLowerName.get(key);
 
@@ -1272,13 +1336,14 @@ async function ensureCatalogVariantsAndDrinkFichas() {
           const varChanged = await ensureVariantFichaAndDeltas({
             product: prod,
             variant: varRow,
-            detalles: [{ idInsumo: vSpec.idInsumo, cantidad: 1, unidadMedida: 'und' }],
-            deltas: [{ tipoAccion: 'AGREGAR', idInsumo: vSpec.idInsumo, idInsumoReemplazado: null, cantidad: 1, unidadMedida: 'und' }],
+            detalles: [{ idInsumo: targetInsumoId, cantidad: 1, unidadMedida: 'und' }],
+            deltas: [{ tipoAccion: 'AGREGAR', idInsumo: targetInsumoId, idInsumoReemplazado: null, cantidad: 1, unidadMedida: 'und' }],
             descripcion: `${prod.nombre} — ${varRow.nombre}`,
             rendimiento: '1 porción',
             tiempoPreparacion: 1,
             procedimiento: 'Servir bebida refrigerada entre 2°C y 4°C según presentación.',
             isDrink: true,
+            forceSyncRecipe: Boolean(vSpec.largeInsumoKey),
             transaction: t
           });
           if (varChanged) changed = true;
@@ -1447,6 +1512,7 @@ async function ensureCatalogVariantsAndDrinkFichas() {
 module.exports = {
   NEW_BASE_INSUMOS,
   NEW_PREPARED_INSUMOS,
+  DRINK_LARGE_SIZE_INSUMOS,
   DRINK_PRODUCT_VARIANTS,
   FOOD_PRODUCT_VARIANTS,
   computeDeltasFromBase,

@@ -1597,6 +1597,9 @@ async function ensureChazinBrandProductNames() {
       "UPDATE `producto` SET `nombre` = REPLACE(`nombre`, 'Papas Corral', 'Papas Chazin') WHERE `nombre` LIKE '%Papas Corral%'"
     );
     await sequelize.query(
+      "UPDATE `producto` SET `configuracionCombo` = REPLACE(`configuracionCombo`, 'Papas Corral', 'Papas Chazin') WHERE `configuracionCombo` LIKE '%Papas Corral%'"
+    );
+    await sequelize.query(
       "UPDATE `variante` SET `nombre` = REPLACE(`nombre`, 'Papas Corral', 'Papas Chazin') WHERE `nombre` LIKE '%Papas Corral%'"
     );
   } catch (err) {

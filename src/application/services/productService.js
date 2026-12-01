@@ -5,6 +5,12 @@ const EventoService = require('./eventoService');
 const { ensureVarianteEventoSchemaOnce } = require('../../infrastructure/utils/dbUtils');
 const { getColombiaDateISO } = require('../../infrastructure/utils/colombiaDateUtils');
 const { computeInsumoStockBreakdown, groupLotesByInsumo } = require('../../infrastructure/utils/stockFefoUtils');
+const {
+  sanitizeChazinBrandName,
+  sanitizeComboConfigNames,
+  isDrinkInsumoOrProduct,
+  resolveDrinkInsumoWithSize
+} = require('../../infrastructure/utils/brandAndDrinkUtils');
 
 const BROKEN_IMAGE_REPLACEMENTS = {
   'photo-1619740455993-9e612b1af08a': 'https://res.cloudinary.com/dckwtknmq/image/upload/v1788993441/c9pne5jrmjv5po93xhhl.jpg'
@@ -16,14 +22,6 @@ function sanitizeProductImageUrl(url) {
     if (url.includes(brokenFragment)) return safeUrl;
   }
   return url;
-}
-
-function sanitizeChazinBrandName(rawName) {
-  if (typeof rawName !== 'string' || !rawName) return rawName || '';
-  return rawName
-    .replace(/\bPapas\s+Corral\b/gi, 'Papas Chazin')
-    .replace(/\bEl\s+Corral\b/gi, 'Chazin Food')
-    .replace(/\bCorral\b/gi, 'Chazin');
 }
 
 function resolveVarianteEstadoValue(v, fallback = 1) {
@@ -91,42 +89,8 @@ function isDummyOrBaseVariant(vName, pName) {
   return false;
 }
 
-function resolveDrinkInsumoId(variantName = '', prodName = '', prodId = 0) {
-  const vn = String(variantName || '').toLowerCase();
-  const pn = String(prodName || '').toLowerCase();
-  const combined = `${vn} ${pn}`;
-  const pid = Number(prodId || 0);
-
-  if (vn.includes('coca') || pid === 8 || pid === 16 || pn.includes('coca')) {
-    if (/con az[uú]car|\boriginal\b|\bcl[aá]sic/.test(vn)) return 29;
-    if (/sin az[uú]car|\blight\b|\bzero\b/.test(vn)) return 32;
-    if (pid === 16 || /sin az[uú]car|\blight\b|\bzero\b/.test(pn)) return 32;
-    return 29;
-  }
-
-  if (vn.includes('pepsi') || pid === 11 || pn.includes('pepsi')) {
-    if (/sin az[uú]car|\blight\b|\bzero\b|\bblack\b/.test(vn)) return 34;
-    if (/regular|\boriginal\b/.test(vn)) return 33;
-    return /sin az[uú]car|\blight\b|\bzero\b|\bblack\b/.test(pn) ? 34 : 33;
-  }
-
-  if (vn.includes('uva')) return 47;
-  if (vn.includes('naranja')) return 48;
-  if (vn.includes('manzana')) return 30;
-  if (vn.includes('colombiana')) return 35;
-  if (vn.includes('sprite')) return 36;
-  if (vn.includes('quatro') || vn.includes('cuatro') || vn.includes('toronja')) return 37;
-  if (vn.includes('agua')) return 31;
-
-  if (pid === 38 || pn.includes('uva')) return 47;
-  if (pid === 39 || pn.includes('naranja')) return 48;
-  if (pid === 9 || pn.includes('manzana')) return 30;
-  if (pid === 12 || pn.includes('colombiana')) return 35;
-  if (pid === 13 || pn.includes('sprite')) return 36;
-  if (pid === 14 || pn.includes('quatro') || pn.includes('cuatro') || pn.includes('toronja')) return 37;
-  if (pid === 10 || pn.includes('agua') || combined.includes('cristal')) return 31;
-
-  return null;
+function resolveDrinkInsumoId(variantName = '', prodName = '', prodId = 0, allInsumos = []) {
+  return resolveDrinkInsumoWithSize(variantName, prodName, prodId, allInsumos);
 }
 
 const buildDefaultFichaQualityFields = (prodName = '', isDrink = false) => {
@@ -553,17 +517,50 @@ class ProductService {
       return null;
     };
 
-    const computeSingleProductStock = (prod) => {
+    const computeSingleProductStock = (prod, { excludeDrinkInsumos = false } = {}) => {
       if (!prod || prod.estado === 0) return 0;
       const ficha = fichaMap.get(prod.idProducto);
       if (ficha && Array.isArray(ficha.detalles) && ficha.detalles.length > 0) {
-        const byFicha = computeStockFromDetalles(ficha.detalles);
+        const targetDetalles = excludeDrinkInsumos
+          ? ficha.detalles.filter((det) => {
+              const ins = insumoByIdMap.get(Number(det.idInsumo)) || det.insumo;
+              return !isDrinkInsumoOrProduct({ idInsumo: det.idInsumo, nombre: ins?.nombre });
+            })
+          : ficha.detalles;
+        const byFicha = computeStockFromDetalles(targetDetalles);
         if (byFicha !== null) return byFicha;
       }
       const directStock = resolveDirectInsumoStock(prod);
       if (directStock !== null) return directStock;
       return 0;
     };
+
+    const serializeDetalleInsumo = (rawIns) => {
+      if (!rawIns) return null;
+      const bd = getInsumoBreakdown(rawIns);
+      return {
+        idInsumo: rawIns.idInsumo,
+        nombre: rawIns.nombre,
+        unidadMedida: rawIns.unidadMedida || 'und',
+        stock: rawIns.stock,
+        stockVigente: bd ? (bd.isInactive ? 0 : bd.stockVigente) : Number(rawIns.stock || 0),
+        controlarStock: bd ? Boolean(bd.controlarStock) : true,
+        precioUnitario: Number(rawIns.precioUnitario || 0)
+      };
+    };
+
+    // Stock disponible de cada bebida activa del catálogo para calcular cupo real de combos con bebida configurable
+    const activeCatalogDrinksStock = [];
+    for (const prodItem of products) {
+      if (!prodItem || prodItem.idProducto === 0 || Number(prodItem.estado) === 0 || Number(prodItem.eliminado) === 1) continue;
+      const cName = prodItem.categoriaProducto ? prodItem.categoriaProducto.nombre : (prodItem.categoria || '');
+      if (!isDrinkInsumoOrProduct({ idProducto: prodItem.idProducto, nombre: prodItem.nombre, categoria: cName })) continue;
+      if (Number(prodItem.idCategoriaProducto) !== 4 && !/bebida|gaseos|refresco/i.test(cName)) continue;
+      activeCatalogDrinksStock.push({
+        idProducto: Number(prodItem.idProducto),
+        stock: computeSingleProductStock(prodItem)
+      });
+    }
 
     // Conteo de ventas por variante (ya precargado en paralelo)
     const ventasMap = new Map();
@@ -583,7 +580,8 @@ class ProductService {
 
         let cfgCombo = null;
         try {
-          cfgCombo = typeof p.configuracionCombo === 'string' ? JSON.parse(p.configuracionCombo) : (p.configuracionCombo || null);
+          const parsedCfg = typeof p.configuracionCombo === 'string' ? JSON.parse(p.configuracionCombo) : (p.configuracionCombo || null);
+          cfgCombo = sanitizeComboConfigNames(parsedCfg);
         } catch (e) {
           cfgCombo = null;
         }
@@ -633,24 +631,24 @@ class ProductService {
 
               let mappedDetalles = [];
               if (hasRealVf) {
-                mappedDetalles = vf.detalles.map(d => ({
-                  idDetalleFicha: d.idDetalleFicha,
-                  idInsumo: d.idInsumo,
-                  cantidad: Number(d.cantidad || 0),
-                  unidadMedida: d.unidadMedida || d.insumo?.unidadMedida || 'und',
-                  precioUnitario: Number(d.insumo?.precioUnitario || insumoByIdMap.get(Number(d.idInsumo))?.precioUnitario || 0),
-                  insumo: d.insumo ? {
-                    idInsumo: d.insumo.idInsumo,
-                    nombre: d.insumo.nombre,
-                    unidadMedida: d.insumo.unidadMedida,
-                    stock: d.insumo.stock,
-                    precioUnitario: Number(d.insumo.precioUnitario || 0)
-                  } : null
-                }));
+                mappedDetalles = vf.detalles.map(d => {
+                  const insRef = d.insumo || insumoByIdMap.get(Number(d.idInsumo)) || null;
+                  return {
+                    idDetalleFicha: d.idDetalleFicha,
+                    idInsumo: d.idInsumo,
+                    cantidad: Number(d.cantidad || 0),
+                    unidadMedida: d.unidadMedida || insRef?.unidadMedida || 'und',
+                    precioUnitario: Number(insRef?.precioUnitario || 0),
+                    insumo: serializeDetalleInsumo(insRef)
+                  };
+                });
               } else if (baseFichaProd && Array.isArray(baseFichaProd.detalles) && baseFichaProd.detalles.length > 0 && rawDeltas.length > 0) {
-                mappedDetalles = buildEffectiveDetallesFromDeltas(baseFichaProd.detalles, rawDeltas, insumoByIdMap);
+                mappedDetalles = buildEffectiveDetallesFromDeltas(baseFichaProd.detalles, rawDeltas, insumoByIdMap).map((d) => ({
+                  ...d,
+                  insumo: serializeDetalleInsumo(d.insumo || insumoByIdMap.get(Number(d.idInsumo)) || null)
+                }));
               } else if (isDrinkProd) {
-                const resolvedDrinkInsId = resolveDrinkInsumoId(v.nombre, p.nombre, p.idProducto);
+                const resolvedDrinkInsId = resolveDrinkInsumoId(v.nombre, p.nombre, p.idProducto, allInsumos);
                 const drinkIns = resolvedDrinkInsId ? insumoByIdMap.get(Number(resolvedDrinkInsId)) : null;
                 if (drinkIns) {
                   mappedDetalles = [{
@@ -659,13 +657,7 @@ class ProductService {
                     cantidad: 1,
                     unidadMedida: 'und',
                     precioUnitario: Number(drinkIns.precioUnitario || 0),
-                    insumo: {
-                      idInsumo: drinkIns.idInsumo,
-                      nombre: drinkIns.nombre,
-                      unidadMedida: drinkIns.unidadMedida || 'und',
-                      stock: drinkIns.stock,
-                      precioUnitario: Number(drinkIns.precioUnitario || 0)
-                    }
+                    insumo: serializeDetalleInsumo(drinkIns)
                   }];
                 }
               }
@@ -731,20 +723,17 @@ class ProductService {
               };
             });
 
-        const baseMappedDetalles = Array.isArray(baseFichaProd?.detalles) ? baseFichaProd.detalles.map(d => ({
-          idDetalleFicha: d.idDetalleFicha,
-          idInsumo: d.idInsumo,
-          cantidad: Number(d.cantidad || 0),
-          unidadMedida: d.unidadMedida || d.insumo?.unidadMedida || 'und',
-          precioUnitario: Number(d.insumo?.precioUnitario || insumoByIdMap.get(Number(d.idInsumo))?.precioUnitario || 0),
-          insumo: d.insumo ? {
-            idInsumo: d.insumo.idInsumo,
-            nombre: d.insumo.nombre,
-            unidadMedida: d.insumo.unidadMedida,
-            stock: d.insumo.stock,
-            precioUnitario: Number(d.insumo.precioUnitario || 0)
-          } : null
-        })) : [];
+        const baseMappedDetalles = Array.isArray(baseFichaProd?.detalles) ? baseFichaProd.detalles.map(d => {
+          const insRef = d.insumo || insumoByIdMap.get(Number(d.idInsumo)) || null;
+          return {
+            idDetalleFicha: d.idDetalleFicha,
+            idInsumo: d.idInsumo,
+            cantidad: Number(d.cantidad || 0),
+            unidadMedida: d.unidadMedida || insRef?.unidadMedida || 'und',
+            precioUnitario: Number(insRef?.precioUnitario || 0),
+            insumo: serializeDetalleInsumo(insRef)
+          };
+        }) : [];
 
         const formattedBaseFicha = baseFichaProd
           ? formatFichaForProductResponse(baseFichaProd, p, null, baseMappedDetalles, null, isDrinkProd)
@@ -764,7 +753,11 @@ class ProductService {
         }
 
         // Calcular stock real disponible según receta, insumo directo o productos del combo (solo stock vigente)
-        let stockDisponible = computeSingleProductStock(p);
+        const comboDrinksRequired = isCombo ? Math.max(0, Math.floor(Number(cfgCombo?.cantidadBebidas || 0))) : 0;
+        const hasConfigurableComboDrinks = Boolean(isCombo && comboDrinksRequired > 0);
+        let stockDisponible = computeSingleProductStock(p, {
+          excludeDrinkInsumos: hasConfigurableComboDrinks
+        });
 
         if (isCombo && Array.isArray(p.itemsCombo) && p.itemsCombo.length > 0) {
           let minCombo = fichaMap.has(p.idProducto) ? stockDisponible : Infinity;
@@ -772,6 +765,12 @@ class ProductService {
             const comp = it.productoComponente;
             const reqCompQty = Math.max(1, Number(it.cantidad || 1));
             if (comp) {
+              if (
+                hasConfigurableComboDrinks &&
+                isDrinkInsumoOrProduct({ idProducto: comp.idProducto, nombre: comp.nombre })
+              ) {
+                continue;
+              }
               if (comp.estado === 0 || Number(comp.eliminado) === 1) {
                 minCombo = 0;
                 break;
@@ -781,6 +780,18 @@ class ProductService {
             }
           }
           stockDisponible = minCombo === Infinity ? 0 : minCombo;
+        }
+
+        if (hasConfigurableComboDrinks) {
+          const allowedIds = Array.isArray(cfgCombo?.bebidasPermitidas) && cfgCombo.bebidasPermitidas.length > 0
+            ? new Set(cfgCombo.bebidasPermitidas.map((id) => Number(id)).filter(Boolean))
+            : null;
+          const totalEligibleDrinksStock = activeCatalogDrinksStock.reduce((sum, drk) => {
+            if (allowedIds && !allowedIds.has(drk.idProducto)) return sum;
+            return sum + Math.max(0, Number(drk.stock || 0));
+          }, 0);
+          const maxCombosByDrinks = Math.floor(totalEligibleDrinksStock / comboDrinksRequired);
+          stockDisponible = Math.min(stockDisponible, maxCombosByDrinks);
         }
 
         if (p.estado === 0) stockDisponible = 0;
