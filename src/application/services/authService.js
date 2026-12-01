@@ -638,11 +638,9 @@ class AuthService {
       throw error;
     }
 
-    const { Op } = require('sequelize');
+    const { Sequelize } = require('sequelize');
     const user = await User.findOne({
-      where: {
-        email: { [Op.like]: targetEmail }
-      },
+      where: Sequelize.where(Sequelize.fn('LOWER', Sequelize.col('email')), targetEmail),
       attributes: ['idUsuario']
     });
 
@@ -715,26 +713,40 @@ class AuthService {
 
   static async forgotPassword(data, options = {}) {
     const { email, correo } = data || {};
-    const targetEmail = (email || correo || '').trim().toLowerCase();
+    const targetEmail = String(email || correo || '').trim().toLowerCase();
 
     if (!targetEmail) {
       const error = new Error('El correo electrónico es requerido');
       error.statusCode = 400;
+      error.code = 'EMAIL_REQUIRED';
       throw error;
     }
 
-    const { Op } = require('sequelize');
+    if (!isValidEmailStrict(targetEmail)) {
+      const error = new Error('El correo electrónico debe incluir @ y un dominio válido (ej: usuario@dominio.com)');
+      error.statusCode = 400;
+      error.code = 'INVALID_EMAIL';
+      throw error;
+    }
+
+    const { Sequelize } = require('sequelize');
     const user = await User.findOne({
-      where: {
-        email: { [Op.like]: targetEmail }
-      }
+      where: Sequelize.where(Sequelize.fn('LOWER', Sequelize.col('email')), targetEmail)
     });
 
-    const genericMessage = 'Si el correo está registrado, recibirás las instrucciones para restablecer tu contraseña.';
-
     if (!user) {
-      // Respuesta unificada para prevenir enumeración de correos (AUD-018)
-      return { message: genericMessage };
+      // No enviar ningún correo e informar explícitamente que el correo no existe en el sistema
+      const error = new Error('Este correo electrónico no está registrado en el sistema.');
+      error.statusCode = 404;
+      error.code = 'EMAIL_NOT_REGISTERED';
+      throw error;
+    }
+
+    if (user.estado === 'INACTIVO' || user.estado === '0' || user.estado === 0) {
+      const error = new Error('Tu cuenta se encuentra inactiva. Comunícate con la administración para reactivarla.');
+      error.statusCode = 403;
+      error.code = 'ACCOUNT_INACTIVE';
+      throw error;
     }
 
     const jwtSecret = getJwtSecret();
@@ -763,7 +775,10 @@ class AuthService {
       throw error;
     }
 
-    return { message: genericMessage };
+    return {
+      success: true,
+      message: 'Hemos enviado las instrucciones para restablecer tu contraseña a tu correo electrónico.'
+    };
   }
 
   static async resetPassword(data) {
@@ -931,8 +946,9 @@ class AuthService {
       }
     } else {
       if (!allowRegister && mode !== 'register') {
-        const error = new Error('La cuenta no existe');
+        const error = new Error('Este correo electrónico no está registrado en el sistema. Regístrate primero para crear tu cuenta.');
         error.statusCode = 404;
+        error.code = 'EMAIL_NOT_REGISTERED';
         throw error;
       }
 
