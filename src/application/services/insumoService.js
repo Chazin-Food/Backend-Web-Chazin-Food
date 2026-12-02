@@ -699,6 +699,15 @@ class InsumoService {
           error.statusCode = 400;
           throw error;
         }
+        const stockActual = parseFloat(insumo.stock || 0);
+        if (stockMaximo !== undefined && stockActual > 0 && effectiveMax + 1e-9 < stockActual) {
+          const unidadLabel = insumo.unidadMedida || 'und';
+          const error = new Error(
+            `El stock máximo (${effectiveMax} ${unidadLabel}) no puede ser inferior al stock activo actual (${stockActual} ${unidadLabel}). Puedes mantener ${stockActual} ${unidadLabel} o establecer un tope superior.`
+          );
+          error.statusCode = 400;
+          throw error;
+        }
 
         if (stockMinimo !== undefined) insumo.stockMinimo = effectiveMin;
         if (stockMaximo !== undefined) insumo.stockMaximo = effectiveMax;

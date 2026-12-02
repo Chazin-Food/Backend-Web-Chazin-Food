@@ -468,3 +468,68 @@ test('CompraService.create rechaza compras con insumos inactivos o eliminados', 
     Insumo.findByPk = origFindInsumo;
   }
 });
+
+test('InsumoService.update bloquea bajar stockMaximo por debajo del stock activo, pero permite mantenerlo o subirlo', async () => {
+  const { Insumo, DetalleInsumoPreparadoInsumo } = models;
+  const origTx = database.sequelize.transaction;
+  const origFindByPk = Insumo.findByPk;
+  const origDipiCount = DetalleInsumoPreparadoInsumo.count;
+  const origGetById = InsumoService.getById;
+
+  const mockInsumo = {
+    idInsumo: 3050,
+    nombre: 'Pan Brioche',
+    idCategoriaInsumo: 1,
+    stock: 100,
+    stockMinimo: 10,
+    stockMaximo: 100,
+    unidadMedida: 'und',
+    tamanioPaquete: null,
+    precioUnitario: 1200,
+    descripcion: '',
+    estado: 1,
+    async save() {
+      return this;
+    }
+  };
+
+  let rollbackCount = 0;
+  try {
+    database.sequelize.transaction = async () => ({
+      commit: async () => {},
+      rollback: async () => {
+        rollbackCount += 1;
+      }
+    });
+    DetalleInsumoPreparadoInsumo.count = async () => 0;
+    Insumo.findByPk = async () => mockInsumo;
+    InsumoService.getById = async () => ({ ...mockInsumo });
+
+    // Caso 1: stock = 100, stockMaximo = 99 -> BLOQUEADO (400)
+    await assert.rejects(
+      () => InsumoService.update(3050, { stockMinimo: 10, stockMaximo: 99 }),
+      (err) => err.statusCode === 400 && /inferior al stock activo actual/i.test(err.message)
+    );
+    assert.equal(mockInsumo.stockMaximo, 100);
+    assert.equal(rollbackCount, 1);
+
+    // Caso 2: stock = 100, mantener stockMaximo = 100 -> PERMITIDO
+    await InsumoService.update(3050, { stockMinimo: 15, stockMaximo: 100 });
+    assert.equal(mockInsumo.stockMinimo, 15);
+    assert.equal(mockInsumo.stockMaximo, 100);
+
+    // Caso 3: stock = 100, subir stockMaximo a 150 -> PERMITIDO
+    await InsumoService.update(3050, { stockMinimo: 15, stockMaximo: 150 });
+    assert.equal(mockInsumo.stockMaximo, 150);
+
+    // Caso 4: stock = 0 (sin stock activo), reducir stockMaximo a 50 -> PERMITIDO
+    mockInsumo.stock = 0;
+    await InsumoService.update(3050, { stockMinimo: 10, stockMaximo: 50 });
+    assert.equal(mockInsumo.stockMaximo, 50);
+  } finally {
+    database.sequelize.transaction = origTx;
+    Insumo.findByPk = origFindByPk;
+    DetalleInsumoPreparadoInsumo.count = origDipiCount;
+    InsumoService.getById = origGetById;
+  }
+});
