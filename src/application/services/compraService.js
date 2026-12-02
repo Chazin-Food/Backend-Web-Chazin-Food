@@ -448,18 +448,38 @@ class CompraService {
     const finalIva = totalIvaCalculado > 0 ? totalIvaCalculado : (parseFloat(data.iva) || 0);
     const finalTotal = (finalSubtotal + finalIva) > 0 ? (finalSubtotal + finalIva) : (parseFloat(data.total) || 0);
 
-    // Validar que ninguna compra exceda el Stock Máximo del insumo
-    if (esEstadoRecibida(estadoNormalizado)) {
-      const cantidadesPorInsumo = new Map();
-      for (const d of detallesProcesados) {
-        const idIns = parseInt(d.idInsumo, 10);
-        if (!idIns) continue;
-        cantidadesPorInsumo.set(idIns, (cantidadesPorInsumo.get(idIns) || 0) + (parseFloat(d.cant) || 0));
-      }
+    // Validar que los insumos existan, estén activos (no inactivos ni eliminados) y no excedan el Stock Máximo
+    const cantidadesPorInsumo = new Map();
+    for (const d of detallesProcesados) {
+      const idIns = parseInt(d.idInsumo, 10);
+      if (!idIns) continue;
+      cantidadesPorInsumo.set(idIns, (cantidadesPorInsumo.get(idIns) || 0) + (parseFloat(d.cant) || 0));
+    }
 
-      for (const [idIns, cantCompra] of cantidadesPorInsumo.entries()) {
-        const insumo = await Insumo.findByPk(idIns);
-        if (!insumo) continue;
+    for (const [idIns, cantCompra] of cantidadesPorInsumo.entries()) {
+      const insumo = await Insumo.findByPk(idIns);
+      if (!insumo) continue;
+      if (Number(insumo.eliminado || 0) === 1) {
+        const error = new Error(`El insumo "${insumo.nombre}" fue eliminado y no puede asociarse a nuevas compras.`);
+        error.statusCode = 400;
+        throw error;
+      }
+      const insEstado = insumo.estado;
+      const insActivo =
+        insEstado === undefined ||
+        insEstado === null ||
+        insEstado === 1 ||
+        insEstado === '1' ||
+        insEstado === true ||
+        String(insEstado).trim().toLowerCase() === 'activo';
+      if (!insActivo) {
+        const error = new Error(
+          `El insumo "${insumo.nombre}" está inactivo y no puede asociarse a nuevas compras. Actívalo primero en Gestión de Insumos.`
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+      if (esEstadoRecibida(estadoNormalizado)) {
         const controlarStock = !String(insumo.descripcion || '').includes('[NO_STOCK_CONTROL]');
         const stockActual = parseFloat(insumo.stock) || 0;
         const stockMax = controlarStock && insumo.stockMaximo !== undefined && insumo.stockMaximo !== null

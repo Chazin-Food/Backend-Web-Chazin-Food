@@ -328,3 +328,143 @@ test('InsumoPreparadoService.update convierte unidades (gr->kg, und->paquete) al
     TrazabilidadService.create = origTrazCreate;
   }
 });
+
+test('InsumoService.update bloquea inactivar un insumo si tiene stock > 0 o lotes activos, y lo permite en stock 0', async () => {
+  const { Insumo, DetalleInsumoPreparadoInsumo, LoteInsumo } = models;
+  const origTx = database.sequelize.transaction;
+  const origFindByPk = Insumo.findByPk;
+  const origDipiCount = DetalleInsumoPreparadoInsumo.count;
+  const origLoteCount = LoteInsumo.count;
+  const origGetById = InsumoService.getById;
+
+  const mockInsumoConStock = {
+    idInsumo: 3001,
+    nombre: 'Tomate Fresco',
+    idCategoriaInsumo: 1,
+    stock: 12,
+    stockMinimo: 2,
+    stockMaximo: 50,
+    unidadMedida: 'Kg',
+    tamanioPaquete: null,
+    precioUnitario: 4000,
+    descripcion: '',
+    estado: 1,
+    async save() {
+      return this;
+    }
+  };
+
+  let rollbackCount = 0;
+  try {
+    database.sequelize.transaction = async () => ({
+      commit: async () => {},
+      rollback: async () => {
+        rollbackCount += 1;
+      }
+    });
+    DetalleInsumoPreparadoInsumo.count = async () => 0;
+    InsumoService.getById = async () => ({ ...mockInsumoConStock, estado: 0 });
+
+    // Caso 1: stock > 0 -> rechaza inactivar
+    Insumo.findByPk = async () => mockInsumoConStock;
+    LoteInsumo.count = async () => 0;
+
+    await assert.rejects(
+      () => InsumoService.update(3001, { estado: 'Inactivo' }),
+      (err) => err.statusCode === 400 && /stock activo/i.test(err.message)
+    );
+
+    // Caso 2: stock == 0 pero aún hay lotes activos -> rechaza inactivar
+    mockInsumoConStock.stock = 0;
+    LoteInsumo.count = async () => 1;
+
+    await assert.rejects(
+      () => InsumoService.update(3001, { estado: 0 }),
+      (err) => err.statusCode === 400 && /lotes activos/i.test(err.message)
+    );
+
+    // Caso 3: stock == 0 y 0 lotes activos -> permite inactivar
+    LoteInsumo.count = async () => 0;
+    await InsumoService.update(3001, { estado: 'Inactivo' });
+    assert.equal(mockInsumoConStock.estado, 0);
+    assert.ok(rollbackCount >= 2);
+  } finally {
+    database.sequelize.transaction = origTx;
+    Insumo.findByPk = origFindByPk;
+    DetalleInsumoPreparadoInsumo.count = origDipiCount;
+    LoteInsumo.count = origLoteCount;
+    InsumoService.getById = origGetById;
+  }
+});
+
+test('CompraService.create rechaza compras con insumos inactivos o eliminados', async () => {
+  const { Compra, Proveedor, Insumo } = models;
+  const origCompraFindOne = Compra.findOne;
+  const origFindProv = Proveedor.findByPk;
+  const origFindInsumo = Insumo.findByPk;
+
+  const todayCol = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Bogota',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
+
+  try {
+    Compra.findOne = async () => null;
+    Proveedor.findByPk = async () => ({
+      idProveedor: 1,
+      nombre: 'Proveedor Activo',
+      estado: 1,
+      eliminado: 0
+    });
+
+    // Insumo inactivo (estado = 0)
+    Insumo.findByPk = async () => ({
+      idInsumo: 77,
+      nombre: 'Harina Inactiva',
+      estado: 0,
+      eliminado: 0,
+      stock: 0,
+      stockMaximo: 50,
+      unidadMedida: 'Kg',
+      descripcion: ''
+    });
+
+    await assert.rejects(
+      () => CompraService.create({
+        idProveedor: 1,
+        numeroFactura: 'FAC-INS-INACT',
+        fechaFactura: todayCol,
+        detalles: [{ idInsumo: 77, cantidad: 5, precioUnitario: 2000 }]
+      }),
+      (err) => err.statusCode === 400 && /inactivo/i.test(err.message)
+    );
+
+    // Insumo eliminado (eliminado = 1)
+    Insumo.findByPk = async () => ({
+      idInsumo: 78,
+      nombre: 'Sal Eliminada',
+      estado: 1,
+      eliminado: 1,
+      stock: 0,
+      stockMaximo: 50,
+      unidadMedida: 'Kg',
+      descripcion: ''
+    });
+
+    await assert.rejects(
+      () => CompraService.create({
+        idProveedor: 1,
+        numeroFactura: 'FAC-INS-DEL',
+        fechaFactura: todayCol,
+        detalles: [{ idInsumo: 78, cantidad: 5, precioUnitario: 2000 }]
+      }),
+      (err) => err.statusCode === 400 && /eliminado/i.test(err.message)
+    );
+  } finally {
+    Compra.findOne = origCompraFindOne;
+    Proveedor.findByPk = origFindProv;
+    Insumo.findByPk = origFindInsumo;
+  }
+});

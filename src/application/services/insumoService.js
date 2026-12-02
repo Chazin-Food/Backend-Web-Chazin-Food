@@ -709,7 +709,33 @@ class InsumoService {
       }
       if (estado !== undefined || insumoData.disponibilidad !== undefined) {
         const rawEst = estado !== undefined ? estado : insumoData.disponibilidad;
-        insumo.estado = (rawEst === 'Activo' || rawEst === 'Disponible' || rawEst === 1 || rawEst === '1' || rawEst === true) ? 1 : 0;
+        const nextEstado = (rawEst === 'Activo' || rawEst === 'Disponible' || rawEst === 1 || rawEst === '1' || rawEst === true) ? 1 : 0;
+        if (nextEstado === 0 && Number(insumo.estado) !== 0 && !options.allowInactiveWithStock) {
+          const stockActual = Number(insumo.stock || 0);
+          if (nextControlarStock && stockActual > 0) {
+            const error = new Error(
+              `No se puede inactivar el insumo "${insumo.nombre}" porque cuenta con un stock activo de ${stockActual} ${insumo.unidadMedida || 'und'}. Para inactivarlo, descarta o agota su stock primero.`
+            );
+            error.statusCode = 400;
+            throw error;
+          }
+          const activeLotes = await LoteInsumo.count({
+            where: {
+              idInsumo,
+              estado: { [Op.ne]: 'AGOTADO' },
+              cantidadDisponible: { [Op.gt]: 0 }
+            },
+            transaction
+          });
+          if (activeLotes > 0) {
+            const error = new Error(
+              `No se puede inactivar el insumo "${insumo.nombre}" porque aún tiene lotes activos o vencidos sin descartar. Descarta o agota los lotes primero.`
+            );
+            error.statusCode = 400;
+            throw error;
+          }
+        }
+        insumo.estado = nextEstado;
       }
       if (insumoData.esAdicion !== undefined) {
         insumo.esAdicion = (insumoData.esAdicion === 1 || insumoData.esAdicion === true || insumoData.esAdicion === '1') ? 1 : 0;
