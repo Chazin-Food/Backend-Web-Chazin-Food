@@ -50,6 +50,22 @@ const RolPermiso = sequelize.define('rolpermiso', {
   }
 }, { tableName: 'rolpermiso', timestamps: false });
 
+const UsuarioRol = sequelize.define('usuariorol', {
+  idUsuarioRol: {
+    type: DataTypes.INTEGER,
+    primaryKey: true,
+    autoIncrement: true
+  },
+  idUsuario: {
+    type: DataTypes.INTEGER,
+    allowNull: false
+  },
+  idRol: {
+    type: DataTypes.INTEGER,
+    allowNull: false
+  }
+}, { tableName: 'usuariorol', timestamps: false });
+
 const User = sequelize.define('usuario', {
   idUsuario: {
     type: DataTypes.INTEGER,
@@ -918,6 +934,9 @@ const LoteInsumo = sequelize.define('loteinsumo', {
 User.belongsTo(Role, { foreignKey: 'idRol', as: 'rolInfo' });
 Role.hasMany(User, { foreignKey: 'idRol' });
 
+User.belongsToMany(Role, { through: UsuarioRol, foreignKey: 'idUsuario', otherKey: 'idRol', as: 'rolesAsignados' });
+Role.belongsToMany(User, { through: UsuarioRol, foreignKey: 'idRol', otherKey: 'idUsuario', as: 'usuariosAsignados' });
+
 User.hasOne(Cliente, { foreignKey: 'idUsuario', as: 'clienteInfo' });
 Cliente.belongsTo(User, { foreignKey: 'idUsuario', as: 'usuario' });
 
@@ -1558,6 +1577,7 @@ module.exports = {
   Role,
   Permiso,
   RolPermiso,
+  UsuarioRol,
   User,
   Cliente,
   Empleado,

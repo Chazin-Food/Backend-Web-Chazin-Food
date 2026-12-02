@@ -5,6 +5,11 @@ const {
   JWT_VERIFY_OPTIONS,
   isTokenRevoked
 } = require('../config/jwtConfig');
+const {
+  userHasAnyRole,
+  userHasAdminRole,
+  userHasCocineroRole
+} = require('../utils/userRoleUtils');
 
 const protect = async (req, res, next) => {
   let token;
@@ -54,11 +59,12 @@ const protect = async (req, res, next) => {
 
 const authorize = (...roles) => {
   return (req, res, next) => {
-    if (req.user && req.user.rol) {
-      const userRol = String(req.user.rol).toLowerCase().trim();
+    if (req.user) {
       const allowedRoles = roles.map(role => String(role).toLowerCase().trim());
-
-      if (allowedRoles.includes(userRol) || (allowedRoles.includes('administrador') && Number(req.user.idRol) === 1)) {
+      if (
+        userHasAnyRole(req.user, allowedRoles, { activeOnly: true }) ||
+        (allowedRoles.includes('administrador') && userHasAdminRole(req.user))
+      ) {
         return next();
       }
       return res.status(403).json({ message: 'No tienes permisos para acceder a esta ruta' });
@@ -107,13 +113,12 @@ const userHasPrivilege = (user, modulos, accion = 'Ver') => {
   const normAccion = String(accion || 'Ver');
   const capAccion = normAccion.charAt(0).toUpperCase() + normAccion.slice(1).toLowerCase();
 
-  const userRol = String(user.rol || '').toLowerCase().trim();
-  if (userRol === 'administrador' || userRol === 'admin' || Number(user.idRol) === 1) {
+  if (userHasAdminRole(user)) {
     return true;
   }
 
   // Permisos estrictos del rol Cocinero: sin escritura en Productos, Insumos ni Fichas Técnicas
-  if (userRol === 'cocinero') {
+  if (userHasCocineroRole(user)) {
     if (targetModulos.includes('Gestión de Producción') && (capAccion === 'Ver' || capAccion === 'Editar')) {
       return true;
     }

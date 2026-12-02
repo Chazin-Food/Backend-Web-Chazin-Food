@@ -34,7 +34,8 @@ const {
   ensureValidationPendingDevolucionOnce,
   ensureInsumoPaqueteSchema,
   ensureChazinBrandProductNames,
-  cleanupAutoSeededAguaSizeVariant
+  cleanupAutoSeededAguaSizeVariant,
+  ensureUsuarioRolSchema
 } = require('../src/infrastructure/utils/dbUtils');
 const { ensureCatalogVariantsAndDrinkFichas } = require('../src/infrastructure/utils/catalogVariantsSync');
 
@@ -51,6 +52,7 @@ async function initializeDatabaseSchema() {
     await ensureVarianteEventoSchema();
     await ensureInsumoPaqueteSchema();
     await ensureUsuarioDocumentoSchema();
+    await ensureUsuarioRolSchema();
     await ensureFichaTecnicaTrashSchema();
     await ensureFichaTecnicaInsumoVariantZero();
     await ensureEventoColumnsSchema();

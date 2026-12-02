@@ -1,11 +1,191 @@
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const { Op } = require('sequelize');
-const { User, Role, Cliente, Permiso } = require('../../persistence/models');
+const { sequelize, User, Role, Cliente, Permiso, UsuarioRol } = require('../../persistence/models');
 const { sanitizeTelefono, sanitizeDocumento, cleanNameAndLastName, formatNombreCompleto, isValidEmailStrict, isValidPersonName } = require('../../infrastructure/utils/validationUtils');
 const EmailService = require('./emailService');
 const { revokeAllUserTokens } = require('../../infrastructure/config/jwtConfig');
 const { parsePaginationParams, buildPaginatedResponse } = require('../../infrastructure/utils/paginationUtils');
+const {
+  MAX_USER_ROLES,
+  isAdminRoleEntry,
+  isClienteRoleEntry,
+  isRoleActive,
+  parseRequestedRoleIds,
+  choosePrimaryRoleId,
+  extractUserRolesList,
+  serializeUserRoles,
+  mergeActiveRolePermissions,
+  resolveEffectiveRoleEstado,
+  isMissingUsuarioRolTableError,
+  ensureUsuarioRolTableOnDemand
+} = require('../../infrastructure/utils/userRoleUtils');
+
+async function runWithUsuarioRolFallback(operation, fallbackValue = null) {
+  if (!UsuarioRol) return fallbackValue;
+  try {
+    return await operation();
+  } catch (err) {
+    if (isMissingUsuarioRolTableError(err)) {
+      const created = await ensureUsuarioRolTableOnDemand(sequelize);
+      if (created) {
+        try {
+          return await operation();
+        } catch (retryErr) {
+          console.warn('Reintento de consulta usuariorol falló:', retryErr.message);
+        }
+      }
+      return fallbackValue;
+    }
+    throw err;
+  }
+}
+
+async function fetchRolesByIds(roleIds = [], includePermisos = false) {
+  const cleanIds = [...new Set(roleIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  if (cleanIds.length === 0 || !Role) return [];
+
+  const includeOpts = includePermisos && Permiso
+    ? [{ model: Permiso, as: 'permisos', through: { attributes: [] } }]
+    : [];
+
+  if (typeof Role.findAll === 'function') {
+    const rows = await Role.findAll({
+      where: { idRol: { [Op.in]: cleanIds } },
+      ...(includeOpts.length > 0 ? { include: includeOpts } : {})
+    });
+    if (Array.isArray(rows)) {
+      const byId = new Map(rows.map((r) => [Number(r.idRol), r]));
+      return cleanIds.map((rid) => byId.get(rid)).filter(Boolean);
+    }
+  }
+
+  if (typeof Role.findByPk === 'function') {
+    const resolved = await Promise.all(
+      cleanIds.map((rid) =>
+        Role.findByPk(rid, includeOpts.length > 0 ? { include: includeOpts } : undefined).catch(() => null)
+      )
+    );
+    return resolved.filter(Boolean);
+  }
+
+  return [];
+}
+
+async function loadAssignedRoleIdsMap(userIds = []) {
+  const map = new Map();
+  const cleanUserIds = [...new Set(userIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  if (cleanUserIds.length === 0 || !UsuarioRol || typeof UsuarioRol.findAll !== 'function') {
+    return map;
+  }
+
+  let rows = [];
+  try {
+    rows = await runWithUsuarioRolFallback(
+      () => UsuarioRol.findAll({ where: { idUsuario: { [Op.in]: cleanUserIds } }, raw: true }),
+      []
+    );
+  } catch (err) {
+    console.warn('No se pudieron consultar roles adicionales en usuariorol (usando idRol principal):', err.message);
+    rows = [];
+  }
+
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      const uid = Number(row.idUsuario);
+      const rid = Number(row.idRol);
+      if (!uid || !rid) continue;
+      if (!map.has(uid)) map.set(uid, []);
+      const list = map.get(uid);
+      if (!list.includes(rid)) list.push(rid);
+    }
+  }
+  return map;
+}
+
+async function syncUserRolesTable(idUsuario, roleIds = []) {
+  const uid = Number(idUsuario);
+  const cleanIds = [...new Set(roleIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+  if (!uid || cleanIds.length === 0 || !UsuarioRol) return;
+
+  await runWithUsuarioRolFallback(async () => {
+    if (typeof UsuarioRol.destroy === 'function') {
+      await UsuarioRol.destroy({ where: { idUsuario: uid } });
+    }
+    if (typeof UsuarioRol.bulkCreate === 'function') {
+      await UsuarioRol.bulkCreate(
+        cleanIds.map((idRol) => ({ idUsuario: uid, idRol })),
+        { ignoreDuplicates: true }
+      );
+    } else if (typeof UsuarioRol.create === 'function') {
+      for (const idRol of cleanIds) {
+        await UsuarioRol.create({ idUsuario: uid, idRol });
+      }
+    }
+  }, null);
+}
+
+async function validateAndResolveRolesAssignment(roleIds, { targetIsAdmin = false, allowAdmin = false } = {}) {
+  if (!Array.isArray(roleIds) || roleIds.length === 0) {
+    const error = new Error('Debes asignar al menos un rol al usuario.');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (roleIds.length > MAX_USER_ROLES) {
+    const error = new Error(`Solo se pueden asignar máximo ${MAX_USER_ROLES} roles por usuario (por ejemplo, Cocinero + Cliente o Vendedor + Cliente).`);
+    error.statusCode = 400;
+    throw error;
+  }
+
+  for (const rid of roleIds) {
+    const isAdmin = await isProtectedAdminRole(rid);
+    if (isAdmin && !allowAdmin && !targetIsAdmin) {
+      const error = new Error('No está permitido asignar el rol Administrador a otros usuarios.');
+      error.statusCode = 403;
+      throw error;
+    }
+  }
+
+  const foundRoles = await fetchRolesByIds(roleIds, false);
+  const roleMap = new Map(foundRoles.map((r) => [Number(r.idRol), r]));
+
+  if (foundRoles.length > 0 && roleMap.size < roleIds.length) {
+    const missing = roleIds.filter((rid) => !roleMap.has(rid));
+    const error = new Error(`Uno o más roles seleccionados no existen en el sistema (ID: ${missing.join(', ')}).`);
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const resolvedEntries = roleIds.map((rid) => roleMap.get(rid) || { idRol: rid, nombre: '', estado: 1 });
+
+  for (const entry of resolvedEntries) {
+    if (isAdminRoleEntry(entry) && !allowAdmin && !targetIsAdmin) {
+      const error = new Error('No está permitido asignar el rol Administrador a otros usuarios.');
+      error.statusCode = 403;
+      throw error;
+    }
+    if (!isRoleActive(entry) && !targetIsAdmin) {
+      const error = new Error(`El rol "${entry.nombre || entry.idRol}" está inactivo y no puede ser asignado.`);
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+
+  const primaryRolId = choosePrimaryRoleId(resolvedEntries);
+  const orderedIds = [
+    primaryRolId,
+    ...roleIds.filter((rid) => Number(rid) !== Number(primaryRolId))
+  ];
+  const includesCliente = resolvedEntries.some((entry) => isClienteRoleEntry(entry));
+
+  return {
+    primaryRolId,
+    roleIds: orderedIds,
+    roles: resolvedEntries,
+    includesCliente
+  };
+}
 
 function getCleanDireccion(raw) {
   if (!raw) return '';
@@ -44,6 +224,33 @@ function isInactiveEstadoValue(estado) {
 }
 
 class UserService {
+  static async loadUserRolesEntries(user, { includePermisos = false } = {}) {
+    if (!user) return [];
+    const uid = Number(user.idUsuario || user.id || 0);
+    const assignedMap = uid ? await loadAssignedRoleIdsMap([uid]) : new Map();
+    const extraIds = (assignedMap.get(uid) || []).filter((rid) => Number(rid) !== Number(user.idRol));
+
+    let extraRoles = [];
+    if (extraIds.length > 0) {
+      extraRoles = await fetchRolesByIds(extraIds, includePermisos);
+    }
+
+    const combined = {
+      idRol: user.idRol,
+      rol: user.rol,
+      rolInfo: user.rolInfo,
+      rolesAsignados: [
+        ...(user.rolInfo ? [user.rolInfo] : []),
+        ...extraRoles
+      ]
+    };
+    return extractUserRolesList(combined);
+  }
+
+  static async syncUserRoles(idUsuario, roleIds) {
+    return syncUserRolesTable(idUsuario, roleIds);
+  }
+
   static async getAllUsers(filterObj = {}) {
     const { isPaginated, page, limit, offset } = parsePaginationParams(filterObj, { defaultLimit: 5, maxLimit: 100 });
     const where = {};
@@ -60,11 +267,35 @@ class UserService {
 
     if (filterObj.rol && filterObj.rol !== 'Todos') {
       const rVal = String(filterObj.rol).trim();
+      let matchingRoleIds = [];
       if (/^\d+$/.test(rVal)) {
-        andClauses.push({ idRol: Number(rVal) });
-      } else {
-        andClauses.push({ '$rolInfo.nombre$': { [Op.like]: `%${rVal}%` } });
+        matchingRoleIds = [Number(rVal)];
+      } else if (Role && typeof Role.findAll === 'function') {
+        const matchedRoles = await Role.findAll({
+          where: { nombre: { [Op.like]: `%${rVal}%` } },
+          attributes: ['idRol']
+        }).catch(() => []);
+        matchingRoleIds = matchedRoles.map((r) => Number(r.idRol)).filter(Boolean);
       }
+
+      let matchingSecondaryUserIds = [];
+      if (matchingRoleIds.length > 0 && UsuarioRol && typeof UsuarioRol.findAll === 'function') {
+        const pivotRows = await runWithUsuarioRolFallback(
+          () => UsuarioRol.findAll({ where: { idRol: { [Op.in]: matchingRoleIds } }, raw: true }),
+          []
+        );
+        matchingSecondaryUserIds = [...new Set((pivotRows || []).map((p) => Number(p.idUsuario)).filter(Boolean))];
+      }
+
+      const roleOrClauses = /^\d+$/.test(rVal)
+        ? [{ idRol: Number(rVal) }]
+        : [{ '$rolInfo.nombre$': { [Op.like]: `%${rVal}%` } }];
+
+      if (matchingSecondaryUserIds.length > 0) {
+        roleOrClauses.push({ idUsuario: { [Op.in]: matchingSecondaryUserIds } });
+      }
+
+      andClauses.push(roleOrClauses.length === 1 ? roleOrClauses[0] : { [Op.or]: roleOrClauses });
     }
 
     if (filterObj.search && String(filterObj.search).trim()) {
@@ -78,6 +309,23 @@ class UserService {
         { telefono: { [Op.like]: `%${q}%` } },
         { '$rolInfo.nombre$': { [Op.like]: `%${q}%` } }
       ];
+      if (Role && typeof Role.findAll === 'function' && UsuarioRol && typeof UsuarioRol.findAll === 'function') {
+        const matchedRoles = await Role.findAll({
+          where: { nombre: { [Op.like]: `%${q}%` } },
+          attributes: ['idRol']
+        }).catch(() => []);
+        const matchedRoleIds = matchedRoles.map((r) => Number(r.idRol)).filter(Boolean);
+        if (matchedRoleIds.length > 0) {
+          const pivotRows = await runWithUsuarioRolFallback(
+            () => UsuarioRol.findAll({ where: { idRol: { [Op.in]: matchedRoleIds } }, raw: true }),
+            []
+          );
+          const pivotUids = [...new Set((pivotRows || []).map((p) => Number(p.idUsuario)).filter(Boolean))];
+          if (pivotUids.length > 0) {
+            searchOr.push({ idUsuario: { [Op.in]: pivotUids } });
+          }
+        }
+      }
       if (digits && /^\d+$/.test(digits)) {
         searchOr.push({ idUsuario: Number(digits) });
       }
@@ -95,29 +343,69 @@ class UserService {
       subQuery: false
     };
 
-    const formatUserRow = (user) => {
-      const { nombre: cleanNom, apellidos: cleanApe } = cleanNameAndLastName(user.nombre, user.apellidos);
-      const cleanTel = sanitizeTelefono(user.telefono);
-      const docVal = (user.numeroDocumento && String(user.numeroDocumento).trim().length >= 6) ? String(user.numeroDocumento).trim() : '';
-      return {
-        _id: user.idUsuario,
-        id: user.idUsuario,
-        idUsuario: user.idUsuario,
-        nombre: cleanNom,
-        apellidos: cleanApe,
-        apellido: cleanApe,
-        tipoDocumento: user.tipoDocumento || 'C.C.',
-        numeroDocumento: docVal,
-        documento: docVal,
-        telefono: cleanTel,
-        email: user.email,
-        correo: user.email,
-        idRol: user.idRol,
-        rol: user.rolInfo ? user.rolInfo.nombre : 'Usuario',
-        estado: user.estado,
-        direccion: getCleanDireccion(user.clienteInfo ? user.clienteInfo.direccion : ''),
-        fechaRegistro: user.fechaRegistro
-      };
+    const hydrateRows = async (rawUsers) => {
+      const list = Array.isArray(rawUsers) ? rawUsers : [];
+      if (list.length === 0) return [];
+
+      const userIds = list.map((u) => Number(u.idUsuario)).filter(Boolean);
+      const assignedMap = await loadAssignedRoleIdsMap(userIds);
+      const allExtraRoleIds = new Set();
+      for (const u of list) {
+        const assigned = assignedMap.get(Number(u.idUsuario)) || [];
+        for (const rid of assigned) {
+          if (Number(rid) !== Number(u.idRol)) allExtraRoleIds.add(Number(rid));
+        }
+      }
+      const extraRolesList = allExtraRoleIds.size > 0 ? await fetchRolesByIds([...allExtraRoleIds], false) : [];
+      const extraRolesById = new Map(extraRolesList.map((r) => [Number(r.idRol), r]));
+
+      return list.map((user) => {
+        const { nombre: cleanNom, apellidos: cleanApe } = cleanNameAndLastName(user.nombre, user.apellidos);
+        const cleanTel = sanitizeTelefono(user.telefono);
+        const docVal = (user.numeroDocumento && String(user.numeroDocumento).trim().length >= 6) ? String(user.numeroDocumento).trim() : '';
+
+        const assignedIds = assignedMap.get(Number(user.idUsuario)) || [];
+        const assignedRoleObjects = [];
+        if (user.rolInfo) assignedRoleObjects.push(user.rolInfo);
+        for (const rid of assignedIds) {
+          if (Number(rid) !== Number(user.idRol) && extraRolesById.has(Number(rid))) {
+            assignedRoleObjects.push(extraRolesById.get(Number(rid)));
+          }
+        }
+        const roleEntries = extractUserRolesList({
+          idRol: user.idRol,
+          rol: user.rolInfo ? user.rolInfo.nombre : 'Usuario',
+          rolInfo: user.rolInfo,
+          rolesAsignados: assignedRoleObjects
+        });
+        const rolesSerialized = serializeUserRoles(roleEntries);
+        const idRoles = roleEntries.map((r) => Number(r.idRol)).filter(Boolean);
+        const rolesNombres = roleEntries.map((r) => r.nombre).filter(Boolean);
+
+        return {
+          _id: user.idUsuario,
+          id: user.idUsuario,
+          idUsuario: user.idUsuario,
+          nombre: cleanNom,
+          apellidos: cleanApe,
+          apellido: cleanApe,
+          tipoDocumento: user.tipoDocumento || 'C.C.',
+          numeroDocumento: docVal,
+          documento: docVal,
+          telefono: cleanTel,
+          email: user.email,
+          correo: user.email,
+          idRol: user.idRol,
+          rol: user.rolInfo ? user.rolInfo.nombre : (rolesNombres[0] || 'Usuario'),
+          idRoles: idRoles.length > 0 ? idRoles : [Number(user.idRol)].filter(Boolean),
+          roles: rolesSerialized,
+          rolesNombres,
+          tieneRolCliente: roleEntries.some((r) => isClienteRoleEntry(r) && isRoleActive(r)),
+          estado: user.estado,
+          direccion: getCleanDireccion(user.clienteInfo ? user.clienteInfo.direccion : ''),
+          fechaRegistro: user.fechaRegistro
+        };
+      });
     };
 
     if (isPaginated) {
@@ -127,11 +415,12 @@ class UserService {
         offset,
         distinct: true
       });
-      return buildPaginatedResponse(rows.map(formatUserRow), count, page, limit);
+      const hydrated = await hydrateRows(rows);
+      return buildPaginatedResponse(hydrated, count, page, limit);
     }
 
     const users = await User.findAll(queryOptions);
-    return users.map(formatUserRow);
+    return hydrateRows(users);
   }
 
   static async getUserById(id) {
@@ -151,9 +440,13 @@ class UserService {
     const { nombre: cleanNom, apellidos: cleanApe } = cleanNameAndLastName(user.nombre, user.apellidos);
     const cleanTel = sanitizeTelefono(user.telefono);
     const docVal = (user.numeroDocumento && String(user.numeroDocumento).trim().length >= 6) ? String(user.numeroDocumento).trim() : '';
-    const permisos = user.rolInfo && user.rolInfo.permisos
-      ? user.rolInfo.permisos.map(p => p.nombrePermiso)
-      : [];
+
+    const roleEntries = await this.loadUserRolesEntries(user, { includePermisos: true });
+    const rolesSerialized = serializeUserRoles(roleEntries);
+    const idRoles = roleEntries.map((r) => Number(r.idRol)).filter(Boolean);
+    const rolesNombres = roleEntries.map((r) => r.nombre).filter(Boolean);
+    const permisos = mergeActiveRolePermissions(roleEntries);
+    const rolEstado = resolveEffectiveRoleEstado(roleEntries);
 
     let metaFoto = null;
     if (user.clienteInfo?.direccion && user.clienteInfo.direccion.trim().startsWith('{')) {
@@ -178,8 +471,12 @@ class UserService {
       email: user.email,
       correo: user.email,
       idRol: user.idRol,
-      rol: user.rolInfo ? user.rolInfo.nombre : 'Usuario',
-      rolEstado: user.rolInfo ? user.rolInfo.estado : 1,
+      rol: user.rolInfo ? user.rolInfo.nombre : (rolesNombres[0] || 'Usuario'),
+      rolEstado,
+      idRoles: idRoles.length > 0 ? idRoles : [Number(user.idRol)].filter(Boolean),
+      roles: rolesSerialized,
+      rolesNombres,
+      tieneRolCliente: roleEntries.some((r) => isClienteRoleEntry(r) && isRoleActive(r)),
       permisos,
       estado: user.estado,
       direccion: getCleanDireccion(user.clienteInfo ? user.clienteInfo.direccion : ''),
@@ -190,7 +487,7 @@ class UserService {
   }
 
   static async createUser(userData) {
-    const { nombre, apellidos, apellido, email, correo, contrasena, contraseña, password, idRol, rol_id, tipoDocumento, documento, numeroDocumento, telefono, direccion, estado } = userData;
+    const { nombre, apellidos, apellido, email, correo, contrasena, contraseña, password, tipoDocumento, documento, numeroDocumento, telefono, direccion, estado } = userData;
     const finalEmail = (email || correo || '').trim().toLowerCase();
     const finalPassword = contrasena || contraseña || password || crypto.randomBytes(12).toString('hex');
     const rawApellido = apellidos || apellido || '';
@@ -198,13 +495,11 @@ class UserService {
     const cleanTel = sanitizeTelefono(telefono);
     const targetTipoDoc = tipoDocumento || 'C.C.';
     const cleanDoc = sanitizeDocumento(documento || numeroDocumento || '', targetTipoDoc);
-    const finalRolId = idRol || rol_id || 4;
 
-    if (await isProtectedAdminRole(finalRolId)) {
-      const error = new Error('No está permitido asignar el rol Administrador al crear usuarios. El rol Administrador es protegido del sistema.');
-      error.statusCode = 403;
-      throw error;
-    }
+    const parsedRoleIds = parseRequestedRoleIds(userData);
+    const requestedRoleIds = parsedRoleIds !== null ? parsedRoleIds : [4];
+    const resolvedRoles = await validateAndResolveRolesAssignment(requestedRoleIds, { targetIsAdmin: false });
+    const finalRolId = resolvedRoles.primaryRolId;
 
     if (!cleanNom || !finalEmail) {
       const error = new Error('Nombre y correo son requeridos');
@@ -262,9 +557,19 @@ class UserService {
       fechaRegistro: new Date()
     });
 
+    await syncUserRolesTable(user.idUsuario, resolvedRoles.roleIds);
+
     const cleanCreatedDir = direccion ? getCleanDireccion(direccion) : '';
-    if (direccion) {
-      const metaStr = JSON.stringify({ direccion: cleanCreatedDir, tipo: 'Nuevo', descuentoPorcentaje: 0, nombre: cleanNom, apellidos: cleanApe, telefono: cleanTel });
+    if (direccion || resolvedRoles.includesCliente) {
+      const metaStr = JSON.stringify({
+        direccion: cleanCreatedDir,
+        tipo: 'Nuevo',
+        descuentoPorcentaje: 0,
+        nombre: cleanNom,
+        apellidos: cleanApe,
+        email: finalEmail,
+        telefono: cleanTel
+      });
       await Cliente.create({
         idUsuario: user.idUsuario,
         direccion: metaStr
@@ -303,21 +608,27 @@ class UserService {
       throw error;
     }
 
-    const rawRequestedRol = userData.idRol !== undefined && userData.idRol !== null && userData.idRol !== ''
-      ? userData.idRol
-      : (userData.rol_id !== undefined && userData.rol_id !== null && userData.rol_id !== '' ? userData.rol_id : null);
+    // Capturar roles previos reales (tabla usuariorol + idRol)
+    const prevAssignedMap = await loadAssignedRoleIdsMap([user.idUsuario]);
+    const prevRoleIds = [...new Set([
+      ...(prevAssignedMap.get(Number(user.idUsuario)) || []),
+      Number(user.idRol)
+    ].filter((n) => Number.isInteger(n) && n > 0))];
 
-    if (rawRequestedRol !== null) {
-      const requestedIsAdmin = await isProtectedAdminRole(rawRequestedRol);
-      if (!targetIsAdmin && requestedIsAdmin) {
-        const error = new Error('No está permitido asignar el rol Administrador a otros usuarios.');
-        error.statusCode = 403;
-        throw error;
-      }
-      if (targetIsAdmin && Number(rawRequestedRol) !== Number(user.idRol)) {
-        const error = new Error('No está permitido cambiar el rol de la cuenta Administrador del sistema.');
-        error.statusCode = 403;
-        throw error;
+    const requestedRoleIds = parseRequestedRoleIds(userData);
+    let resolvedRolesUpdate = null;
+
+    if (requestedRoleIds !== null) {
+      if (targetIsAdmin) {
+        const requestedDiffersFromAdmin =
+          requestedRoleIds.length !== 1 || Number(requestedRoleIds[0]) !== Number(user.idRol);
+        if (requestedDiffersFromAdmin) {
+          const error = new Error('No está permitido cambiar el rol de la cuenta Administrador del sistema.');
+          error.statusCode = 403;
+          throw error;
+        }
+      } else {
+        resolvedRolesUpdate = await validateAndResolveRolesAssignment(requestedRoleIds, { targetIsAdmin: false });
       }
     }
 
@@ -329,6 +640,7 @@ class UserService {
 
     // Capturar snapshot exacto ANTES de aplicar cambios para notificar SOLO los campos realmente modificados
     const existingCliente = await Cliente.findOne({ where: { idUsuario: id } }).catch(() => null);
+    const prevRoleSig = [...prevRoleIds].sort((a, b) => a - b).join(',');
     const prevSnapshot = {
       nombre: String(user.nombre || '').trim(),
       apellidos: String(user.apellidos || '').trim(),
@@ -337,12 +649,13 @@ class UserService {
       numeroDocumento: String(user.numeroDocumento || '').trim(),
       telefono: String(user.telefono || '').trim(),
       idRol: Number(user.idRol),
+      roleSig: prevRoleSig,
       estado: String(user.estado || '').trim().toUpperCase(),
       foto: String(user.foto || '').trim(),
       direccion: existingCliente ? getCleanDireccion(existingCliente.direccion || '') : ''
     };
 
-    const { nombre, apellidos, apellido, email, correo, contrasena, contraseña, password, idRol, rol_id, tipoDocumento, documento, numeroDocumento, telefono, direccion, estado, foto, avatar } = userData;
+    const { nombre, apellidos, apellido, email, correo, contrasena, contraseña, password, tipoDocumento, documento, numeroDocumento, telefono, direccion, estado, foto, avatar } = userData;
 
     // 1. Name format validation (nombres homónimos permitidos)
     if (nombre !== undefined || apellidos !== undefined || apellido !== undefined) {
@@ -403,10 +716,11 @@ class UserService {
       user.numeroDocumento = cleanDoc;
     }
 
-    const prevRol = user.idRol;
     const prevEstado = user.estado;
     if (telefono !== undefined) user.telefono = sanitizeTelefono(telefono);
-    if (idRol || rol_id) user.idRol = idRol || rol_id;
+    if (resolvedRolesUpdate) {
+      user.idRol = resolvedRolesUpdate.primaryRolId;
+    }
     if (estado) user.estado = estado;
     if (foto !== undefined || avatar !== undefined) {
       user.foto = foto !== undefined ? foto : (avatar !== undefined ? avatar : null);
@@ -427,12 +741,23 @@ class UserService {
 
     await user.save();
 
-    if (passwordUpdated || Number(user.idRol) !== Number(prevRol) || String(user.estado || '').toUpperCase() !== String(prevEstado || '').toUpperCase()) {
+    const nextRoleIds = resolvedRolesUpdate ? resolvedRolesUpdate.roleIds : prevRoleIds;
+    if (resolvedRolesUpdate) {
+      await syncUserRolesTable(user.idUsuario, resolvedRolesUpdate.roleIds);
+    }
+
+    const nextRoleSig = [...nextRoleIds].sort((a, b) => a - b).join(',');
+    const rolesChanged = nextRoleSig !== prevSnapshot.roleSig;
+    const hasClienteRoleAfter = resolvedRolesUpdate
+      ? resolvedRolesUpdate.includesCliente
+      : (nextRoleIds.includes(4) || Number(user.idRol) === 4);
+
+    if (passwordUpdated || rolesChanged || String(user.estado || '').toUpperCase() !== String(prevEstado || '').toUpperCase()) {
       revokeAllUserTokens(id);
     }
 
     let currentDireccion = prevSnapshot.direccion;
-    if (passwordUpdated || direccion !== undefined || foto !== undefined || avatar !== undefined || (Number(user.idRol) === 4 && !existingCliente)) {
+    if (passwordUpdated || direccion !== undefined || foto !== undefined || avatar !== undefined || (hasClienteRoleAfter && !existingCliente)) {
       const cleanDir = direccion !== undefined ? getCleanDireccion(direccion) : undefined;
       if (cleanDir !== undefined) currentDireccion = cleanDir;
       let cliente = existingCliente;
@@ -450,7 +775,7 @@ class UserService {
         if (passwordUpdated) meta.tienePasswordLocal = true;
         cliente.direccion = JSON.stringify(meta);
         await cliente.save();
-      } else if (cleanDir || Number(user.idRol) === 4) {
+      } else if (cleanDir || hasClienteRoleAfter) {
         const metaStr = JSON.stringify({
           direccion: cleanDir || '',
           tipo: 'Nuevo',
@@ -484,7 +809,7 @@ class UserService {
       if (String(user.email || '').trim().toLowerCase() !== prevSnapshot.email) modifiedList.push('Correo Electrónico');
       if (String(user.tipoDocumento || '').trim() !== prevSnapshot.tipoDocumento) modifiedList.push('Tipo de Documento');
       if (String(user.numeroDocumento || '').trim() !== prevSnapshot.numeroDocumento) modifiedList.push('Número de Documento');
-      if (Number(user.idRol) !== prevSnapshot.idRol) modifiedList.push('Rol de Usuario');
+      if (rolesChanged) modifiedList.push(nextRoleIds.length > 1 ? 'Roles de Usuario' : 'Rol de Usuario');
       if (String(user.estado || '').trim().toUpperCase() !== prevSnapshot.estado) modifiedList.push('Estado de Cuenta');
       if (String(currentDireccion || '').trim() !== prevSnapshot.direccion) modifiedList.push('Dirección');
       if (String(user.foto || '').trim() !== prevSnapshot.foto) modifiedList.push('Foto de Perfil');
@@ -580,6 +905,9 @@ class UserService {
 
     // 4. Intentar eliminación protegida
     try {
+      if (UsuarioRol && typeof UsuarioRol.destroy === 'function') {
+        await runWithUsuarioRolFallback(() => UsuarioRol.destroy({ where: { idUsuario: id } }), null);
+      }
       if (cliente) {
         await cliente.destroy();
       }

@@ -1,8 +1,9 @@
 const VentaService = require('../../application/services/ventaService');
 const { Cliente } = require('../../persistence/models');
 const { userHasPrivilege } = require('../../infrastructure/middlewares/authMiddleware');
+const { userHasClienteRole } = require('../../infrastructure/utils/userRoleUtils');
 
-const isClienteRole = (user) => String(user?.rol || '').toLowerCase().trim() === 'cliente' || Number(user?.idRol) === 4;
+const isClienteRole = (user) => userHasClienteRole(user);
 const STAFF_VENTAS_VIEW = ['Gestión de Ventas', 'Gestión de Producción', 'Dashboard'];
 
 /**
@@ -41,12 +42,22 @@ const getVentas = async (req, res, next) => {
       limit: req.query.limit
     };
 
-    // Los clientes solo pueden consultar sus propios pedidos ("Mis Pedidos") — filtrado directo en SQL
-    if (!canViewAll) {
+    // Los clientes (o empleados duales solicitando ?misPedidos=1 en /perfil) solo consultan sus propios pedidos personales
+    const onlyOwnOrdersRequested =
+      req.query.misPedidos === '1' ||
+      req.query.misPedidos === 'true' ||
+      req.query.onlyMine === '1';
+
+    if (!canViewAll || onlyOwnOrdersRequested) {
       const idUsuario = req.user.idUsuario || req.user.id;
       const idCliente = await getClienteIdDeUsuario(idUsuario);
+      if (onlyOwnOrdersRequested && canViewAll && !idCliente) {
+        return res.json([]);
+      }
       filter.scopeClienteId = idCliente;
-      filter.scopeUsuarioId = idUsuario;
+      if (!onlyOwnOrdersRequested || !canViewAll) {
+        filter.scopeUsuarioId = idUsuario;
+      }
     }
 
     const ventas = await VentaService.getAll(filter);
@@ -107,8 +118,12 @@ const createVenta = async (req, res, next) => {
     delete payload.aprobadoPorUsuarioId;
     payload.idUsuario = req.user.idUsuario || req.user.id;
 
-    if (!canCreateStaffSale) {
-      // Un cliente nunca puede auto-aprobar su pago ni fijar estado entregado ni suplantar otro cliente
+    const isOnlinePersonalPurchase =
+      String(payload.origen || '').toUpperCase().trim() === 'ONLINE' &&
+      !payload.idCliente;
+
+    if (!canCreateStaffSale || isOnlinePersonalPurchase) {
+      // Una compra personal en línea nunca puede auto-aprobar pago ni fijar precios/descuentos desde el cliente
       delete payload.estadoAprobacion;
       delete payload.estadoPago;
       delete payload.estadoEntrega;

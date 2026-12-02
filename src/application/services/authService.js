@@ -11,6 +11,13 @@ const {
   JWT_SESSION_TTL,
   revokeAllUserTokens
 } = require('../../infrastructure/config/jwtConfig');
+const {
+  isClienteRoleEntry,
+  isRoleActive,
+  serializeUserRoles,
+  mergeActiveRolePermissions,
+  resolveEffectiveRoleEstado
+} = require('../../infrastructure/utils/userRoleUtils');
 
 // Hash dummy para igualar el tiempo de respuesta cuando el correo no existe (mitigación de timing oracle)
 const DUMMY_BCRYPT_HASH = '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
@@ -190,6 +197,8 @@ class AuthService {
     };
 
     const user = await User.create(userPayload);
+    const UserService = require('./userService');
+    await UserService.syncUserRoles(user.idUsuario, [finalRolId]).catch(() => {});
 
     let createdCliente = null;
     if (finalRolId === 4) {
@@ -247,6 +256,10 @@ class AuthService {
       correo: user.email,
       rol: role ? role.nombre : 'Cliente',
       idRol: user.idRol,
+      idRoles: [Number(user.idRol)],
+      roles: [{ idRol: Number(user.idRol), id: Number(user.idRol), nombre: role ? role.nombre : 'Cliente', estado: 1 }],
+      rolesNombres: [role ? role.nombre : 'Cliente'],
+      tieneRolCliente: true,
       direccion: getCleanDireccion(direccion || ''),
       tipo: 'Nuevo',
       descuentoPorcentaje: 0,
@@ -331,18 +344,24 @@ class AuthService {
       throw error;
     }
 
-    if (user.rolInfo && (user.rolInfo.estado === 0 || user.rolInfo.estado === '0')) {
+    const UserService = require('./userService');
+    const roleEntries = await UserService.loadUserRolesEntries(user, { includePermisos: true });
+    const effectiveRolEstado = resolveEffectiveRoleEstado(roleEntries);
+
+    if (effectiveRolEstado === 0) {
       const error = new Error('El rol asignado a tu cuenta se encuentra inactivo. Comunícate con el administrador.');
       error.statusCode = 403;
       throw error;
     }
 
-    const rolNombre = user.rolInfo ? user.rolInfo.nombre : 'Usuario';
+    const rolesSerialized = serializeUserRoles(roleEntries);
+    const idRoles = roleEntries.map((r) => Number(r.idRol)).filter(Boolean);
+    const rolesNombres = roleEntries.map((r) => r.nombre).filter(Boolean);
+    const tieneRolCliente = roleEntries.some((r) => isClienteRoleEntry(r) && isRoleActive(r));
+    const rolNombre = user.rolInfo ? user.rolInfo.nombre : (rolesNombres[0] || 'Usuario');
     const direccion = getCleanDireccion(user.clienteInfo ? user.clienteInfo.direccion : '');
-    // Extract permission names from the role's associated permissions
-    const permisos = user.rolInfo && user.rolInfo.permisos
-      ? user.rolInfo.permisos.map(p => p.nombrePermiso)
-      : [];
+    // Unir permisos de todos los roles activos asignados al usuario
+    const permisos = mergeActiveRolePermissions(roleEntries);
 
     let fidelidadObj = null;
     let preferenciasCompra = null;
@@ -350,7 +369,7 @@ class AuthService {
     let tipoCliente = 'Nuevo';
     let descuentoPorcentaje = 0;
 
-    if (!user.clienteInfo && (user.idRol === 4 || user.rolInfo?.nombre?.toLowerCase() === 'cliente')) {
+    if (!user.clienteInfo && tieneRolCliente) {
       try {
         const [clientRecord] = await Cliente.findOrCreate({
           where: { idUsuario: user.idUsuario },
@@ -420,6 +439,10 @@ class AuthService {
       correo: user.email,
       rol: rolNombre,
       idRol: user.idRol,
+      idRoles: idRoles.length > 0 ? idRoles : [Number(user.idRol)].filter(Boolean),
+      roles: rolesSerialized,
+      rolesNombres,
+      tieneRolCliente,
       permisos,
       direccion,
       tipo: tipoCliente,
@@ -446,9 +469,14 @@ class AuthService {
       throw error;
     }
 
-    const permisos = user.rolInfo && user.rolInfo.permisos
-      ? user.rolInfo.permisos.map(p => p.nombrePermiso)
-      : [];
+    const UserService = require('./userService');
+    const roleEntries = await UserService.loadUserRolesEntries(user, { includePermisos: true });
+    const rolesSerialized = serializeUserRoles(roleEntries);
+    const idRoles = roleEntries.map((r) => Number(r.idRol)).filter(Boolean);
+    const rolesNombres = roleEntries.map((r) => r.nombre).filter(Boolean);
+    const tieneRolCliente = roleEntries.some((r) => isClienteRoleEntry(r) && isRoleActive(r));
+    const effectiveRolEstado = resolveEffectiveRoleEstado(roleEntries);
+    const permisos = mergeActiveRolePermissions(roleEntries);
 
     let fidelidadObj = null;
     let preferenciasCompra = null;
@@ -456,7 +484,7 @@ class AuthService {
     let tipoCliente = 'Nuevo';
     let descuentoPorcentaje = 0;
 
-    if (!user.clienteInfo && (user.idRol === 4 || user.rolInfo?.nombre?.toLowerCase() === 'cliente')) {
+    if (!user.clienteInfo && tieneRolCliente) {
       try {
         const [clientRecord] = await Cliente.findOrCreate({
           where: { idUsuario: user.idUsuario },
@@ -525,9 +553,13 @@ class AuthService {
       telefono: user.telefono,
       email: user.email,
       correo: user.email,
-      rol: user.rolInfo ? user.rolInfo.nombre : 'Usuario',
-      rolEstado: user.rolInfo ? user.rolInfo.estado : 1,
+      rol: user.rolInfo ? user.rolInfo.nombre : (rolesNombres[0] || 'Usuario'),
+      rolEstado: effectiveRolEstado,
       idRol: user.idRol,
+      idRoles: idRoles.length > 0 ? idRoles : [Number(user.idRol)].filter(Boolean),
+      roles: rolesSerialized,
+      rolesNombres,
+      tieneRolCliente,
       permisos,
       estado: user.estado,
       direccion: getCleanDireccion(user.clienteInfo ? user.clienteInfo.direccion : ''),
@@ -912,7 +944,9 @@ class AuthService {
         throw error;
       }
 
-      if (user.rolInfo && (user.rolInfo.estado === 0 || user.rolInfo.estado === '0')) {
+      const UserServiceGoogle = require('./userService');
+      const existingGoogleRoles = await UserServiceGoogle.loadUserRolesEntries(user, { includePermisos: true });
+      if (resolveEffectiveRoleEstado(existingGoogleRoles) === 0) {
         const error = new Error('El rol asignado a tu cuenta se encuentra inactivo. Comunícate con el administrador.');
         error.statusCode = 403;
         throw error;
@@ -920,8 +954,10 @@ class AuthService {
 
       // Si estaba PENDIENTE y es cuenta Cliente verificada por Google, queda activada (cuentas administrativas requieren activación explícita)
       if (user.estado === 'PENDIENTE') {
-        const isClientAccount = Number(user.idRol) === 4 || String(user.rolInfo?.nombre || '').toLowerCase() === 'cliente';
-        if (!isClientAccount) {
+        const isPureClientAccount =
+          existingGoogleRoles.length > 0 &&
+          existingGoogleRoles.every((r) => isClienteRoleEntry(r));
+        if (!isPureClientAccount) {
           const error = new Error('Tu cuenta administrativa está pendiente de activación. Usa el enlace enviado a tu correo electrónico.');
           error.statusCode = 403;
           throw error;
@@ -976,6 +1012,9 @@ class AuthService {
         fechaRegistro: new Date()
       });
 
+      const UserServiceNewGoogle = require('./userService');
+      await UserServiceNewGoogle.syncUserRoles(user.idUsuario, [finalRolId]).catch(() => {});
+
       // Crear registro de cliente asociado con fidelidad
       try {
         const metaStr = JSON.stringify({
@@ -1020,11 +1059,16 @@ class AuthService {
       }).catch(err => console.error('Background welcome email error in googleLogin:', err.message));
     }
 
-    const rolNombre = user.rolInfo ? user.rolInfo.nombre : 'Cliente';
+    const UserServicePostGoogle = require('./userService');
+    const googleRoleEntries = await UserServicePostGoogle.loadUserRolesEntries(user, { includePermisos: true });
+    const googleRolesSerialized = serializeUserRoles(googleRoleEntries);
+    const googleIdRoles = googleRoleEntries.map((r) => Number(r.idRol)).filter(Boolean);
+    const googleRolesNombres = googleRoleEntries.map((r) => r.nombre).filter(Boolean);
+    const googleTieneRolCliente = googleRoleEntries.some((r) => isClienteRoleEntry(r) && isRoleActive(r));
+
+    const rolNombre = user.rolInfo ? user.rolInfo.nombre : (googleRolesNombres[0] || 'Cliente');
     const direccion = getCleanDireccion(user.clienteInfo ? user.clienteInfo.direccion : '');
-    const permisos = user.rolInfo && user.rolInfo.permisos
-      ? user.rolInfo.permisos.map(p => p.nombrePermiso)
-      : [];
+    const permisos = mergeActiveRolePermissions(googleRoleEntries);
 
     let fidelidadObj = null;
     let preferenciasCompra = null;
@@ -1032,7 +1076,7 @@ class AuthService {
     let tipoCliente = 'Nuevo';
     let descuentoPorcentaje = 0;
 
-    if (!user.clienteInfo && (user.idRol === 4 || user.rolInfo?.nombre?.toLowerCase() === 'cliente')) {
+    if (!user.clienteInfo && googleTieneRolCliente) {
       try {
         const [clientRecord] = await Cliente.findOrCreate({
           where: { idUsuario: user.idUsuario },
@@ -1102,6 +1146,10 @@ class AuthService {
       correo: user.email,
       rol: rolNombre,
       idRol: user.idRol,
+      idRoles: googleIdRoles.length > 0 ? googleIdRoles : [Number(user.idRol)].filter(Boolean),
+      roles: googleRolesSerialized,
+      rolesNombres: googleRolesNombres,
+      tieneRolCliente: googleTieneRolCliente,
       estado: user.estado,
       permisos,
       direccion,

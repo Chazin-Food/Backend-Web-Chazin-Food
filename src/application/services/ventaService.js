@@ -1310,15 +1310,21 @@ class VentaService {
       throw error;
     }
 
-    // Determine if the operating user is sales staff (Administrador idRol=1 o Vendedor idRol=3, nunca Cocinero idRol=2 ni Cliente idRol=4)
-    const userRoleName = String(userObj.rolInfo ? userObj.rolInfo.nombre : '').toLowerCase().trim();
-    const isStaff = (
-      Number(userObj.idRol) === 1 ||
-      Number(userObj.idRol) === 3 ||
-      userRoleName.includes('admin') ||
-      userRoleName.includes('vendedor') ||
-      userRoleName.includes('cajero')
-    );
+    // Determine if the operating user is sales staff across all assigned roles (Administrador idRol=1 o Vendedor idRol=3)
+    const UserService = require('./userService');
+    const { userHasSalesStaffRole } = require('../../infrastructure/utils/userRoleUtils');
+    const userRoleEntries = await UserService.loadUserRolesEntries(userObj, { includePermisos: false }).catch(() => []);
+    const isStaff = userHasSalesStaffRole({
+      idRol: userObj.idRol,
+      rol: userObj.rolInfo ? userObj.rolInfo.nombre : '',
+      rolInfo: userObj.rolInfo,
+      roles: userRoleEntries
+    });
+
+    // Un empleado con rol adicional Cliente (o staff comprando para sí mismo en la tienda online)
+    // envía origen='ONLINE' sin idCliente externo -> debe tratarse como compra personal de cliente, nunca Mostrador.
+    const rawOrigenEarly = String(data.origen || earlyObs.origen || '').toUpperCase().replace(/\s+/g, '_');
+    const isOnlineSelfPurchase = !esDevolucion && (rawOrigenEarly === 'ONLINE' || rawOrigenEarly === 'WEB') && !data.idCliente;
 
     let finalClienteId = null;
 
@@ -1330,7 +1336,7 @@ class VentaService {
         throw error;
       }
       finalClienteId = targetClienteDev.idCliente;
-    } else if (isStaff) {
+    } else if (isStaff && !isOnlineSelfPurchase) {
       // Staff (Vendedor/Admin) creating POS sale -> seller is employee, NOT customer
       if (data.idCliente) {
         const targetCliente = await Cliente.findByPk(data.idCliente, {
@@ -1577,10 +1583,10 @@ class VentaService {
     let finalDescuento = 0;
 
     const ClienteService = require('./clienteService');
-    const isMostradorSale = (!data.idCliente && isStaff) ||
+    const isMostradorSale =
+      (!isOnlineSelfPurchase && !data.idCliente && isStaff) ||
       (data.clienteNombre && String(data.clienteNombre).toLowerCase().includes('mostrador')) ||
-      (parsedObs.clienteNombre && String(parsedObs.clienteNombre).toLowerCase().includes('mostrador')) ||
-      (!data.idCliente && isStaff);
+      (parsedObs.clienteNombre && String(parsedObs.clienteNombre).toLowerCase().includes('mostrador'));
 
     if (!esDevolucion && finalClienteId && !isMostradorSale) {
       try {

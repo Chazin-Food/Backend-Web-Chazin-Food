@@ -1393,9 +1393,8 @@ class ProduccionService {
       throw err;
     }
 
-    const isCocinero =
-      Number(user?.idRol) === 2 ||
-      String(user?.rol || '').toLowerCase().trim() === 'cocinero';
+    const { userHasCocineroRole, userHasAdminRole } = require('../../infrastructure/utils/userRoleUtils');
+    const isCocinero = userHasCocineroRole(user) && !userHasAdminRole(user);
 
     // En pedidos a Domicilio: el cocinero debe despachar primero (Listo -> Despachado) y no saltar directo a Entregado
     if (esDomicilio && isRequestingEntregado && isCocinero && curCoc !== 'DESPACHADO' && curCoc !== 'EN_CAMINO') {

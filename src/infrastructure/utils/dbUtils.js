@@ -1699,6 +1699,33 @@ async function ensureFichaTecnicaPreparadoFKFixOnce() {
   return _fichaTecnicaPreparadoFKPromise;
 }
 
+/**
+ * Crea de forma idempotente la tabla pivote `usuariorol` (hasta 2 roles por usuario)
+ * y realiza backfill automático desde `usuario.idRol` para usuarios existentes.
+ */
+async function ensureUsuarioRolSchema() {
+  const sequelize = connectDB.sequelize;
+  try {
+    await sequelize.query(`
+      CREATE TABLE IF NOT EXISTS \`usuariorol\` (
+        \`idUsuarioRol\` INT NOT NULL AUTO_INCREMENT,
+        \`idUsuario\` INT NOT NULL,
+        \`idRol\` INT NOT NULL,
+        PRIMARY KEY (\`idUsuarioRol\`),
+        UNIQUE KEY \`uq_usuario_rol\` (\`idUsuario\`, \`idRol\`),
+        KEY \`idx_usuariorol_rol\` (\`idRol\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    await sequelize.query(`
+      INSERT IGNORE INTO \`usuariorol\` (\`idUsuario\`, \`idRol\`)
+      SELECT \`idUsuario\`, \`idRol\` FROM \`usuario\` WHERE \`idRol\` IS NOT NULL
+    `);
+    console.log('[DB Migration] Tabla usuariorol verificada y sincronizada con usuario.idRol.');
+  } catch (err) {
+    console.warn('[DB Migration] No se pudo asegurar tabla usuariorol:', err.message);
+  }
+}
+
 module.exports = {
   resetAutoIncrement,
   resequenceTableIds,
@@ -1738,5 +1765,6 @@ module.exports = {
   ensureChazinBrandProductNames,
   cleanupAutoSeededAguaSizeVariant,
   ensureFichaTecnicaPreparadoFKFix,
-  ensureFichaTecnicaPreparadoFKFixOnce
+  ensureFichaTecnicaPreparadoFKFixOnce,
+  ensureUsuarioRolSchema
 };

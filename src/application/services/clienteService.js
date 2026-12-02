@@ -1,5 +1,6 @@
 const { Op } = require('sequelize');
-const { Cliente, User, Role, Venta, DetalleVentaProducto } = require('../../persistence/models');
+const { sequelize, Cliente, User, Role, UsuarioRol, Venta, DetalleVentaProducto } = require('../../persistence/models');
+const { isMissingUsuarioRolTableError, ensureUsuarioRolTableOnDemand } = require('../../infrastructure/utils/userRoleUtils');
 const { resetAutoIncrement, resequenceTableIds } = require('../../infrastructure/utils/dbUtils');
 const { sanitizeTelefono, cleanNameAndLastName, formatNombreCompleto, sanitizeDocumento, isValidEmailStrict, isValidPersonName } = require('../../infrastructure/utils/validationUtils');
 const bcrypt = require('bcryptjs');
@@ -273,7 +274,7 @@ class ClienteService {
 
   static async getAll(filterObj = {}) {
     const { isPaginated, page, limit, offset } = parsePaginationParams(filterObj, { defaultLimit: 5, maxLimit: 100 });
-    const [clientes, allVentas] = await Promise.all([
+    const [clientes, allVentas, pivotClienteUserIds] = await Promise.all([
       Cliente.findAll({
         order: [['idCliente', 'ASC']],
         include: [
@@ -293,7 +294,24 @@ class ClienteService {
         },
         order: [['idVenta', 'DESC']],
         include: [{ model: DetalleVentaProducto, as: 'detalles', separate: true }]
-      }).catch(() => [])
+      }).catch(() => []),
+      (async () => {
+        if (!UsuarioRol || typeof UsuarioRol.findAll !== 'function') return new Set();
+        const query = () => UsuarioRol.findAll({ where: { idRol: 4 }, attributes: ['idUsuario'], raw: true });
+        try {
+          const rows = await query();
+          return new Set((rows || []).map((r) => Number(r.idUsuario)).filter(Boolean));
+        } catch (err) {
+          if (isMissingUsuarioRolTableError(err)) {
+            const ok = await ensureUsuarioRolTableOnDemand(sequelize);
+            if (ok) {
+              const rows = await query().catch(() => []);
+              return new Set((rows || []).map((r) => Number(r.idUsuario)).filter(Boolean));
+            }
+          }
+          return new Set();
+        }
+      })()
     ]);
 
     const ventasByCliente = new Map();
@@ -316,12 +334,18 @@ class ClienteService {
         continue;
       }
 
-      // Exclude staff users (Administrador, Vendedor, Cocinero) from client list
+      // Excluir usuarios puramente staff (Administrador, Vendedor, Cocinero) que NO tienen el rol adicional Cliente
       if (c.usuario) {
-        const userRolId = c.usuario.idRol;
+        const userRolId = Number(c.usuario.idRol);
         const rolNom = String(c.usuario.rolInfo?.nombre || '').toLowerCase();
-        if (userRolId === 1 || userRolId === 2 || userRolId === 3 ||
-            rolNom.includes('admin') || rolNom.includes('vendedor') || rolNom.includes('cocinero')) {
+        const hasClienteRoleAssigned =
+          userRolId === 4 ||
+          rolNom === 'cliente' ||
+          pivotClienteUserIds.has(Number(c.usuario.idUsuario));
+        if (!hasClienteRoleAssigned && (
+          userRolId === 1 || userRolId === 2 || userRolId === 3 ||
+          rolNom.includes('admin') || rolNom.includes('vendedor') || rolNom.includes('cocinero')
+        )) {
           continue;
         }
       }
