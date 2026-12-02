@@ -619,17 +619,31 @@ class InsumoService {
         }
       }
 
-      // Unidad de medida: bloqueada si está en preparado o tiene lotes activos
+      const currentParsed = parseNoStockFlag(insumo.descripcion);
+
+      // Unidad de medida: bloqueada si está en preparado, tiene lotes activos o tiene stock activo
       if (unidadMedida !== undefined && String(unidadMedida).trim() !== '' && String(unidadMedida).trim() !== String(insumo.unidadMedida || '').trim()) {
         if (estaEnPreparado && !options.allowFullUpdate) {
           const error = new Error('No se puede cambiar la unidad de medida porque este insumo está asociado a un insumo preparado.');
           error.statusCode = 400;
           throw error;
         }
-        // Bloquear si hay lotes activos para evitar desíncronización stock/lotes
-        const lotesActivos = await LoteInsumo.count({ where: { idInsumo, estado: { [Op.ne]: 'AGOTADO' } }, transaction });
+        // Bloquear si hay lotes activos con cantidad disponible > 0 para evitar desincronización stock/lotes
+        const lotesActivos = await LoteInsumo.count({
+          where: {
+            idInsumo,
+            estado: { [Op.ne]: 'AGOTADO' },
+            cantidadDisponible: { [Op.gt]: 0 }
+          },
+          transaction
+        });
         if (lotesActivos > 0) {
           const error = new Error('No se puede cambiar la unidad de medida porque este insumo tiene lotes de compra activos. Descarta o agota todos los lotes primero.');
+          error.statusCode = 400;
+          throw error;
+        }
+        if (currentParsed.controlarStock && Number(insumo.stock || 0) > 0) {
+          const error = new Error('No se puede cambiar la unidad de medida porque este insumo tiene stock activo. Descarta o agota el stock primero.');
           error.statusCode = 400;
           throw error;
         }
@@ -655,7 +669,6 @@ class InsumoService {
 
       // ── Campos editables: Stock Mínimo, Stock Máximo, Descripción, Estado, IVA y Adición ──
       // Los datos maestros (nombre, categoría, unidad, precio/costo y stock) son inmutables
-      const currentParsed = parseNoStockFlag(insumo.descripcion);
       const nextControlarStock = insumoData.controlarStock !== undefined
         ? !(insumoData.controlarStock === false || insumoData.controlarStock === 0 || insumoData.controlarStock === 'false')
         : currentParsed.controlarStock;

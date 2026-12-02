@@ -35,6 +35,28 @@ function esEstadoCancelada(estado) {
   return normalizarEstado(estado) === ESTADO_CANCELADA;
 }
 
+function formatCompraInsumo(insumoObj) {
+  if (!insumoObj) return null;
+  const raw = insumoObj.get ? insumoObj.get({ plain: true }) : insumoObj;
+  const controlarStock = !String(raw.descripcion || '').includes('[NO_STOCK_CONTROL]');
+  const stockActual = parseFloat(raw.stock || 0);
+  const stockMinimo = parseFloat(raw.stockMinimo || 0);
+  const stockMaximo = raw.stockMaximo !== undefined && raw.stockMaximo !== null ? parseFloat(raw.stockMaximo) : 0;
+  const puedeComprar = controlarStock && stockMaximo > 0
+    ? Math.max(0, Number((stockMaximo - stockActual).toFixed(2)))
+    : null;
+  return {
+    idInsumo: raw.idInsumo,
+    nombre: raw.nombre,
+    unidadMedida: raw.unidadMedida,
+    controlarStock,
+    stock: stockActual,
+    stockMinimo,
+    stockMaximo,
+    puedeComprar
+  };
+}
+
 class CompraService {
   static async getAll(filterObj = {}) {
     const { isPaginated, page, limit, offset } = parsePaginationParams(filterObj, { defaultLimit: 5, maxLimit: 100 });
@@ -72,7 +94,7 @@ class CompraService {
           model: DetalleCompraInsumo,
           as: 'detalles',
           separate: true,
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'stock', 'stockMinimo', 'stockMaximo', 'descripcion'] }]
         },
         { model: LoteInsumo, as: 'lotes', separate: true, required: false }
       ],
@@ -175,7 +197,7 @@ class CompraService {
             numeroLote: d.numeroLote || null,
             fechaVencimiento: d.fechaVencimiento || null,
             lotes: Array.isArray(lotesParsed) ? lotesParsed : [],
-            insumo: d.insumo || null
+            insumo: formatCompraInsumo(d.insumo)
           };
         })
       };
@@ -196,7 +218,7 @@ class CompraService {
         { model: User, as: 'usuarioCancelacion', attributes: ['idUsuario', 'nombre', 'apellidos'], required: false },
         {
           model: DetalleCompraInsumo, as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'stock', 'stockMinimo', 'stockMaximo', 'descripcion'] }]
         },
         { model: LoteInsumo, as: 'lotes', required: false }
       ]
@@ -269,7 +291,7 @@ class CompraService {
           numeroLote: d.numeroLote || null,
           fechaVencimiento: d.fechaVencimiento || null,
           lotes: Array.isArray(lotesParsed) ? lotesParsed : [],
-          insumo: d.insumo || null
+          insumo: formatCompraInsumo(d.insumo)
         };
       })
     };
@@ -418,9 +440,12 @@ class CompraService {
       for (const [idIns, cantCompra] of cantidadesPorInsumo.entries()) {
         const insumo = await Insumo.findByPk(idIns);
         if (!insumo) continue;
+        const controlarStock = !String(insumo.descripcion || '').includes('[NO_STOCK_CONTROL]');
         const stockActual = parseFloat(insumo.stock) || 0;
-        const stockMax = insumo.stockMaximo !== undefined && insumo.stockMaximo !== null ? parseFloat(insumo.stockMaximo) : 100;
-        if (stockMax > 0 && stockActual + cantCompra > stockMax) {
+        const stockMax = controlarStock && insumo.stockMaximo !== undefined && insumo.stockMaximo !== null
+          ? parseFloat(insumo.stockMaximo)
+          : 0;
+        if (controlarStock && stockMax > 0 && stockActual + cantCompra > stockMax) {
           const disponible = Math.max(0, Math.round((stockMax - stockActual) * 100) / 100);
           const error = new Error(
             `La compra de "${insumo.nombre}" excede su stock máximo (${stockMax} ${insumo.unidadMedida || 'und'}). Stock actual: ${stockActual}, espacio disponible: ${disponible}. Descarta stock o lotes antes de comprar más.`
