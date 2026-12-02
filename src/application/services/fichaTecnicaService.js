@@ -182,6 +182,7 @@ class FichaTecnicaService {
           idInsumo: d.insumo.idInsumo,
           nombre: d.insumo.nombre,
           unidadMedida: d.insumo.unidadMedida,
+          tamanioPaquete: d.insumo.tamanioPaquete || null,
           precioUnitario: Number(d.insumo.precioUnitario || 0)
         } : null
       }))
@@ -230,7 +231,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
         },
         { model: Product, as: 'producto' },
         { model: Insumo, as: 'insumoInfo' },
@@ -266,7 +267,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
         },
         { model: Variante, as: 'variante' },
         { model: Product, as: 'producto', attributes: ['idProducto', 'nombre', 'estado', 'eliminado'] }
@@ -289,7 +290,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
         },
         { model: Variante, as: 'variante' },
         { model: Product, as: 'producto', attributes: ['idProducto', 'nombre', 'estado'] }
@@ -306,7 +307,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
         },
         { model: Variante, as: 'variante' },
         { model: InsumoPreparado, as: 'insumoPreparado', attributes: ['id', 'nombre', 'estado', 'eliminado', 'unidadMedida', 'descripcion'] },
@@ -445,7 +446,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
         }
       ],
       order: [['idFichaTecnica', 'ASC']]
@@ -532,7 +533,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
         }
       ]
     });
@@ -622,7 +623,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
         }
       ],
       transaction: options.transaction
@@ -709,19 +710,20 @@ class FichaTecnicaService {
 
         // Mantener sincronizada la tabla detalleinsumopreparadoinsumo cuando la ficha se guarda directamente
         if (!options.skipSyncPreparadoDetalles && Array.isArray(inputDetalles) && inputDetalles.length > 0) {
+          const { convertPrepUnits } = require('./insumoPreparadoService');
           const insumoIds = inputDetalles
             .map((d) => Number(d.idInsumo || d.id))
             .filter((n) => Number.isFinite(n) && n > 0);
           const dbInsumos = insumoIds.length > 0 && typeof Insumo.findAll === 'function'
             ? await Insumo.findAll({
                 where: { idInsumo: insumoIds },
-                attributes: ['idInsumo', 'precioUnitario'],
+                attributes: ['idInsumo', 'precioUnitario', 'unidadMedida', 'tamanioPaquete'],
                 raw: true,
                 transaction: options.transaction
               }).catch(() => [])
             : [];
-          const priceMap = new Map(
-            dbInsumos.map((row) => [Number(row.idInsumo), parseFloat(row.precioUnitario || 0)])
+          const dbInsumoMap = new Map(
+            dbInsumos.map((row) => [Number(row.idInsumo), row])
           );
 
           await DetalleInsumoPreparadoInsumo.destroy({
@@ -734,10 +736,14 @@ class FichaTecnicaService {
           for (const d of inputDetalles) {
             const insId = Number(d.idInsumo || d.id);
             if (!Number.isFinite(insId) || insId <= 0) continue;
+            const dbIns = dbInsumoMap.get(insId) || null;
             const cant = parseFloat(d.cantidad || 1);
             const rawPrice = parseFloat(d.precioUnitario ?? d.costoUnitario ?? d.insumo?.precioUnitario ?? 0);
-            const resolvedPrice = rawPrice > 0 ? rawPrice : (priceMap.get(insId) || 0);
-            calcCostoTotal += cant * resolvedPrice;
+            const resolvedPrice = rawPrice > 0 ? rawPrice : parseFloat(dbIns?.precioUnitario || 0);
+            const cantConvertida = dbIns?.unidadMedida && cant > 0 && typeof convertPrepUnits === 'function'
+              ? convertPrepUnits(cant, d.unidadMedida || dbIns.unidadMedida, dbIns.unidadMedida, dbIns)
+              : cant;
+            calcCostoTotal += cantConvertida * resolvedPrice;
             prepDetallesPayload.push({
               idPreparado: prep.id,
               idInsumo: insId,
@@ -752,7 +758,10 @@ class FichaTecnicaService {
               transaction: options.transaction
             });
           }
-          if (calcCostoTotal > 0) {
+          const explicitPrecioEnt = data.datosEntidad?.precioUnitario ?? data.costoEstimado;
+          if (explicitPrecioEnt !== undefined && explicitPrecioEnt !== null && explicitPrecioEnt !== '' && Number(explicitPrecioEnt) >= 0) {
+            prepUpdates.costoTotal = Number(explicitPrecioEnt);
+          } else if (calcCostoTotal > 0) {
             prepUpdates.costoTotal = calcCostoTotal;
           }
         }
@@ -827,7 +836,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
         }
       ]
     });

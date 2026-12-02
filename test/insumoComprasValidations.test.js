@@ -223,3 +223,108 @@ test('CompraService.getById incluye stock, stockMinimo, stockMaximo y puedeCompr
     Compra.findByPk = origFindByPk;
   }
 });
+
+test('CompraService.create bloquea registrar compra con proveedor inactivo o eliminado', async () => {
+  const { Proveedor } = models;
+  const origFindProv = Proveedor.findByPk;
+  const todayCol = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+
+  try {
+    // Proveedor inactivo (estado = 0)
+    Proveedor.findByPk = async () => ({
+      idProveedor: 5,
+      nombre: 'Distribuidora Inactiva',
+      estado: 0,
+      eliminado: 0
+    });
+
+    await assert.rejects(
+      () => CompraService.create({
+        idProveedor: 5,
+        numeroFactura: 'FAC-TEST-INACT',
+        fechaFactura: todayCol,
+        detalles: [{ idInsumo: 1, cantidad: 2, precioUnitario: 1000 }]
+      }),
+      (err) => err.statusCode === 400 && /inactivo/i.test(err.message)
+    );
+
+    // Proveedor eliminado (eliminado = 1)
+    Proveedor.findByPk = async () => ({
+      idProveedor: 6,
+      nombre: 'Proveedor Eliminado',
+      estado: 1,
+      eliminado: 1
+    });
+
+    await assert.rejects(
+      () => CompraService.create({
+        idProveedor: 6,
+        numeroFactura: 'FAC-TEST-DEL',
+        fechaFactura: todayCol,
+        detalles: [{ idInsumo: 1, cantidad: 2, precioUnitario: 1000 }]
+      }),
+      (err) => err.statusCode === 400 && /eliminado/i.test(err.message)
+    );
+  } finally {
+    Proveedor.findByPk = origFindProv;
+  }
+});
+
+test('InsumoPreparadoService.update convierte unidades (gr->kg, und->paquete) al recalcular costoTotal', async () => {
+  const { InsumoPreparado, DetalleInsumoPreparadoInsumo, Insumo } = models;
+  const TrazabilidadService = require('../src/application/services/trazabilidadService');
+
+  const origPrepFindByPk = InsumoPreparado.findByPk;
+  const origDipiDestroy = DetalleInsumoPreparadoInsumo.destroy;
+  const origDipiCreate = DetalleInsumoPreparadoInsumo.create;
+  const origInsumoFindAll = Insumo.findAll;
+  const origInsumoFindOne = Insumo.findOne;
+  const origPrepFindOne = InsumoPreparado.findOne;
+  const origGetById = InsumoPreparadoService.getById;
+  const origTrazCreate = TrazabilidadService.create;
+
+  const mockPrep = {
+    id: 55,
+    nombre: 'Salsa Especial Unit',
+    descripcion: '',
+    unidadMedida: 'porción',
+    estado: 1,
+    costoTotal: 99999,
+    async save() {
+      return this;
+    }
+  };
+
+  try {
+    InsumoPreparado.findByPk = async () => mockPrep;
+    Insumo.findOne = async () => null;
+    InsumoPreparado.findOne = async () => null;
+    Insumo.findAll = async () => ([
+      { idInsumo: 10, precioUnitario: 10000, unidadMedida: 'Kg', tamanioPaquete: null },
+      { idInsumo: 11, precioUnitario: 5000, unidadMedida: 'Paquete', tamanioPaquete: '1x5' }
+    ]);
+    DetalleInsumoPreparadoInsumo.destroy = async () => 1;
+    DetalleInsumoPreparadoInsumo.create = async (row) => row;
+    TrazabilidadService.create = async () => ({});
+    InsumoPreparadoService.getById = async () => ({ ...mockPrep });
+
+    const res = await InsumoPreparadoService.update(55, {
+      insumos: [
+        { idInsumo: 10, cantidad: 250, unidadMedida: 'gr' }, // 0.25 kg * 10000 = 2500
+        { idInsumo: 11, cantidad: 2, unidadMedida: 'und' }   // (2/5) paq * 5000 = 2000
+      ]
+    });
+
+    assert.equal(mockPrep.costoTotal, 4500);
+    assert.equal(res.costoTotal, 4500);
+  } finally {
+    InsumoPreparado.findByPk = origPrepFindByPk;
+    DetalleInsumoPreparadoInsumo.destroy = origDipiDestroy;
+    DetalleInsumoPreparadoInsumo.create = origDipiCreate;
+    Insumo.findAll = origInsumoFindAll;
+    Insumo.findOne = origInsumoFindOne;
+    InsumoPreparado.findOne = origPrepFindOne;
+    InsumoPreparadoService.getById = origGetById;
+    TrazabilidadService.create = origTrazCreate;
+  }
+});

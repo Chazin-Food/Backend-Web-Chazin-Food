@@ -320,6 +320,26 @@ class CompraService {
       throw error;
     }
 
+    const proveedorRecord = await Proveedor.findByPk(idProv);
+    if (!proveedorRecord || Number(proveedorRecord.eliminado || 0) === 1) {
+      const error = new Error('El proveedor seleccionado no existe o fue eliminado.');
+      error.statusCode = 400;
+      throw error;
+    }
+    const provEstado = proveedorRecord.estado;
+    const provActivo =
+      provEstado === 1 ||
+      provEstado === '1' ||
+      provEstado === true ||
+      String(provEstado || '').trim().toLowerCase() === 'activo';
+    if (!provActivo) {
+      const error = new Error(
+        `El proveedor "${proveedorRecord.nombre}" está inactivo y no puede asociarse a nuevas compras. Actívalo primero o selecciona otro proveedor.`
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+
     const numFactura = data.numeroFactura ? String(data.numeroFactura).trim() : '';
     if (!numFactura) {
       const error = new Error('El número de factura es obligatorio');

@@ -106,7 +106,7 @@ class InsumoPreparadoService {
               {
                 model: DetalleFichaInsumo,
                 as: 'detalles',
-                include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
+                include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
               }
             ]
           }
@@ -161,7 +161,14 @@ class InsumoPreparadoService {
           cantidad: cant,
           unidadMedida: d.unidadMedida,
           precioUnitario: pUnit,
-          subtotal: sub
+          subtotal: sub,
+          insumo: d.insumo ? {
+            idInsumo: d.insumo.idInsumo,
+            nombre: d.insumo.nombre,
+            unidadMedida: d.insumo.unidadMedida,
+            tamanioPaquete: d.insumo.tamanioPaquete || null,
+            precioUnitario: parseFloat(d.insumo.precioUnitario || 0)
+          } : null
         };
       }) : [];
 
@@ -256,7 +263,7 @@ class InsumoPreparadoService {
             {
               model: DetalleFichaInsumo,
               as: 'detalles',
-              include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario'] }]
+              include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
             }
           ]
         }
@@ -319,7 +326,14 @@ class InsumoPreparadoService {
         cantidad: cant,
         unidadMedida: d.unidadMedida,
         precioUnitario: pUnit,
-        subtotal: sub
+        subtotal: sub,
+        insumo: d.insumo ? {
+          idInsumo: d.insumo.idInsumo,
+          nombre: d.insumo.nombre,
+          unidadMedida: d.insumo.unidadMedida,
+          tamanioPaquete: d.insumo.tamanioPaquete || null,
+          precioUnitario: parseFloat(d.insumo.precioUnitario || 0)
+        } : null
       };
     }) : [];
 
@@ -522,21 +536,25 @@ class InsumoPreparadoService {
       const dbInsumos = insumoIds.length > 0 && typeof Insumo.findAll === 'function'
         ? await Insumo.findAll({
           where: { idInsumo: insumoIds },
-          attributes: ['idInsumo', 'precioUnitario'],
+          attributes: ['idInsumo', 'precioUnitario', 'unidadMedida', 'tamanioPaquete'],
           raw: true
         }).catch(() => [])
         : [];
-      const priceMap = new Map(
-        dbInsumos.map(row => [Number(row.idInsumo), parseFloat(row.precioUnitario || 0)])
+      const dbInsumoMap = new Map(
+        dbInsumos.map(row => [Number(row.idInsumo), row])
       );
 
       let costoTotal = 0;
       const resolvedItems = itemsList.map(item => {
         const insId = Number(item.idInsumo || item.id);
         const cant = parseFloat(item.cantidad || 0);
+        const dbIns = dbInsumoMap.get(insId) || null;
         const rawPrice = parseFloat(item.precioUnitario || 0);
-        const resolvedPrice = rawPrice > 0 ? rawPrice : (priceMap.get(insId) || 0);
-        costoTotal += cant * resolvedPrice;
+        const resolvedPrice = rawPrice > 0 ? rawPrice : parseFloat(dbIns?.precioUnitario || 0);
+        const cantConvertida = dbIns?.unidadMedida && cant > 0
+          ? convertPrepUnits(cant, item.unidadMedida || dbIns.unidadMedida, dbIns.unidadMedida, dbIns)
+          : cant;
+        costoTotal += cantConvertida * resolvedPrice;
         return {
           idPreparado: id,
           idInsumo: insId,
@@ -668,5 +686,8 @@ class InsumoPreparadoService {
     return { message: 'Insumo preparado eliminado físicamente' };
   }
 }
+
+InsumoPreparadoService.convertPrepUnits = convertPrepUnits;
+InsumoPreparadoService.parsePaqueteSize = parsePaqueteSize;
 
 module.exports = InsumoPreparadoService;
