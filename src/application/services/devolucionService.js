@@ -585,8 +585,10 @@ class DevolucionService {
 
     const eligibility = calculateSaleEligibility(venta);
     const plainVenta = venta.get({ plain: true });
+    const obsVenta = parseJsonSafe(plainVenta.observaciones, {});
+    const obsProductos = Array.isArray(obsVenta?.productos) ? obsVenta.productos : [];
 
-    // Extraer lista resumida de productos disponibles para devolución
+    // Extraer lista resumida de productos disponibles para devolución incluyendo sus especificaciones originales
     const productos = (plainVenta.detalles || []).map(det => {
       const rawProdName = det.variante?.producto?.nombre || '';
       const rawVarName = det.variante?.nombre || '';
@@ -597,6 +599,14 @@ class DevolucionService {
       const nombreCompleto = nombreVariante && nombreVariante !== 'Normal' && nombreVariante !== 'Estándar'
         ? `${nombre} (${nombreVariante})`
         : nombre;
+
+      const obsMatch = obsProductos.find(
+        (op) =>
+          (det.idVariante && Number(op.idVariante) === Number(det.idVariante)) ||
+          String(op.nombre || '').trim().toLowerCase() === String(nombre || '').trim().toLowerCase()
+      );
+      const detObsStr = det.observaciones && !String(det.observaciones).startsWith('{') ? String(det.observaciones).trim() : '';
+
       return {
         idDetalleVenta: det.idDetalleVenta,
         idVariante: det.idVariante,
@@ -605,7 +615,10 @@ class DevolucionService {
         cantidadOriginal: det.cantidad,
         precioUnitario: Number(det.precioUnitario || 0),
         subtotal: Number(det.subtotal || 0),
-        imagen: det.variante?.producto?.imagen || null
+        imagen: det.variante?.producto?.imagen || null,
+        especificaciones: obsMatch?.observaciones || detObsStr || obsVenta?.especificaciones || null,
+        ingredientesRemovidos: Array.isArray(obsMatch?.ingredientesRemovidos) ? obsMatch.ingredientesRemovidos : null,
+        adiciones: Array.isArray(obsMatch?.adiciones) ? obsMatch.adiciones : null
       };
     });
 
@@ -615,6 +628,7 @@ class DevolucionService {
       codigoVenta: `VEN-${String(venta.idVenta).padStart(4, '0')}`,
       fechaVenta: venta.fechaVenta,
       totalVenta: Number(venta.total || 0),
+      especificacionesPedido: obsVenta?.especificaciones || obsVenta?.nota || '',
       cliente: formatCliente(plainVenta.cliente),
       elegible: eligibility.elegible,
       politicaInfo: eligibility,
@@ -759,6 +773,15 @@ class DevolucionService {
       item.idDetalleVenta = detVenta.idDetalleVenta;
       item.precioUnitario = precioUnit;
       item.subtotal = Number((cant * precioUnit).toFixed(2));
+      if (item.productoEntregado !== undefined) {
+        item.productoEntregado = String(item.productoEntregado || '').trim() || null;
+      }
+      if (item.especificacionesReemplazo !== undefined) {
+        item.especificacionesReemplazo = String(item.especificacionesReemplazo || '').trim() || null;
+      }
+      if (item.productoPedido === undefined) {
+        item.productoPedido = item.nombre || null;
+      }
       montoCalculado += item.subtotal;
     }
 
@@ -801,7 +824,7 @@ class DevolucionService {
     return this.getById(nuevaDevolucion.idDevolucion);
   }
 
-  static async _crearOrdenReemplazoParaDevolucion(devolucion, currentUser = null) {
+  static async _crearOrdenReemplazoParaDevolucion(devolucion, currentUser = null, overrideOpts = {}) {
     const VentaService = require('./ventaService');
     const { DetalleVentaAdicion, Adicion } = require('../../persistence/models');
 
@@ -893,26 +916,60 @@ class DevolucionService {
         }));
       }
 
+      const obsNotas = [];
+      if (item.productoEntregado) {
+        obsNotas.push(`Entregado por error: ${item.productoEntregado}`);
+      }
+      if (item.especificacionesReemplazo) {
+        obsNotas.push(`Esp. reposición: ${item.especificacionesReemplazo}`);
+      } else if (item.especificaciones) {
+        obsNotas.push(`Esp. pedido: ${item.especificaciones}`);
+      } else if (obsMatch?.observaciones) {
+        obsNotas.push(obsMatch.observaciones);
+      }
+
       return {
         idVariante: item.idVariante || detOrig?.idVariante || obsMatch?.idVariante || null,
         idProducto: item.idProducto || detOrig?.variante?.idProducto || detOrig?.variante?.producto?.idProducto || obsMatch?.idProducto || null,
-        nombre: item.nombre || detOrig?.variante?.producto?.nombre || obsMatch?.nombre || 'Producto',
+        nombre: item.productoPedido || item.nombre || detOrig?.variante?.producto?.nombre || obsMatch?.nombre || 'Producto',
         cantidad: Math.max(1, Number(item.cantidad) || 1),
         precioUnitario: 0,
         subtotal: 0,
-        observacion: `Reposición por devolución ${codigoDev}${obsMatch?.observaciones ? ` (${obsMatch.observaciones})` : ''}`,
-        ingredientesRemovidos: Array.isArray(obsMatch?.ingredientesRemovidos) ? obsMatch.ingredientesRemovidos : [],
+        observacion: `Reposición por devolución ${codigoDev}${obsNotas.length > 0 ? ` (${obsNotas.join(' · ')})` : ''}`,
+        ingredientesRemovidos: Array.isArray(item.ingredientesRemovidos)
+          ? item.ingredientesRemovidos
+          : (Array.isArray(obsMatch?.ingredientesRemovidos) ? obsMatch.ingredientesRemovidos : []),
         personalizaciones: (obsMatch?.personalizaciones && typeof obsMatch.personalizaciones === 'object') ? obsMatch.personalizaciones : undefined,
         adiciones
       };
     });
 
+    const resumenCambioItems = sourceItems
+      .filter((it) => it.productoEntregado || it.especificacionesReemplazo)
+      .map((it) => {
+        const pedidoNom = it.productoPedido || it.nombre || 'Producto';
+        const parts = [`Pidió: ${pedidoNom}`];
+        if (it.productoEntregado) parts.push(`Recibió: ${it.productoEntregado}`);
+        if (it.especificacionesReemplazo) parts.push(`Obs.: ${it.especificacionesReemplazo}`);
+        return parts.join(' / ');
+      })
+      .join(' | ');
+
     const specParts = [
       `DEVOLUCIÓN ${codigoDev} (Pedido original ${codigoVen})`,
       `Cambio de alimento: ${devolucion.motivo}`
     ];
+    if (resumenCambioItems) {
+      specParts.push(resumenCambioItems);
+    }
+    if (devolucion.descripcion) {
+      specParts.push(`Detalle cliente: ${String(devolucion.descripcion).trim()}`);
+    }
     if (deliveryCtx.especificaciones) {
       specParts.push(`Obs. originales: ${deliveryCtx.especificaciones}`);
+    }
+    if (overrideOpts?.especificacionesReposicion) {
+      specParts.push(`Nota reposición: ${String(overrideOpts.especificacionesReposicion).trim()}`);
     }
 
     const ordenReemplazo = await VentaService.create({
@@ -957,7 +1014,16 @@ class DevolucionService {
       throw new Error(`Devolución #${idDevolucion} no encontrada.`);
     }
 
-    const { estado, motivoRechazo, accionRealizada, valorDevuelto, tipoResolucion, estadoReembolso, referenciaReembolso } = updateData;
+    const {
+      estado,
+      motivoRechazo,
+      accionRealizada,
+      valorDevuelto,
+      tipoResolucion,
+      estadoReembolso,
+      referenciaReembolso,
+      especificacionesReposicion
+    } = updateData;
 
     const estadoNorm = String(estado || '').toUpperCase().trim();
     if (!POLICIES.ESTADOS.includes(estadoNorm)) {
@@ -996,7 +1062,11 @@ class DevolucionService {
 
     const resolucionFinal = devolucion.tipoResolucion;
     if ((estadoNorm === 'APROBADA' || estadoNorm === 'COMPLETADA') && isCambioProductoResolution(resolucionFinal) && !devolucion.idVentaReemplazo) {
-      const { ordenReemplazo, deliveryCtx, codigoDev } = await this._crearOrdenReemplazoParaDevolucion(devolucion, currentUser);
+      const { ordenReemplazo, deliveryCtx, codigoDev } = await this._crearOrdenReemplazoParaDevolucion(
+        devolucion,
+        currentUser,
+        { especificacionesReposicion }
+      );
       const codReemplazo = ordenReemplazo?.numeroVenta || (ordenReemplazo?.idVenta ? `VEN-${String(ordenReemplazo.idVenta).padStart(4, '0')}` : null);
       devolucion.idVentaReemplazo = ordenReemplazo?.idVenta || ordenReemplazo?.id || null;
       devolucion.codigoVentaReemplazo = codReemplazo;

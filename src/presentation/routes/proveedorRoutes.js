@@ -19,7 +19,7 @@ const {
 const { protect, requirePrivilege } = require('../../infrastructure/middlewares/authMiddleware');
 const { cacheResponse } = require('../../infrastructure/utils/apiCache');
 
-const cacheProveedores = cacheResponse('proveedores', { ttlMs: 20000, cacheControl: 'private, max-age=10' });
+const cacheProveedores = cacheResponse('proveedores', { ttlMs: 20000, cacheControl: 'private, no-cache' });
 
 router.use(protect);
 

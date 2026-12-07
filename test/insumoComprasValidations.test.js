@@ -6,6 +6,9 @@ const database = require('../src/persistence/config/db');
 const InsumoService = require('../src/application/services/insumoService');
 const InsumoPreparadoService = require('../src/application/services/insumoPreparadoService');
 const CompraService = require('../src/application/services/compraService');
+const ProveedorService = require('../src/application/services/proveedorService');
+const TrazabilidadService = require('../src/application/services/trazabilidadService');
+const { getColombiaDateISO } = require('../src/infrastructure/utils/colombiaDateUtils');
 
 test('InsumoService.update permite cambiar unidadMedida cuando el insumo es nuevo (stock=0 y sin lotes activos)', async () => {
   const { Insumo, DetalleInsumoPreparadoInsumo, LoteInsumo } = models;
@@ -531,5 +534,168 @@ test('InsumoService.update bloquea bajar stockMaximo por debajo del stock activo
     Insumo.findByPk = origFindByPk;
     DetalleInsumoPreparadoInsumo.count = origDipiCount;
     InsumoService.getById = origGetById;
+  }
+});
+
+test('ProveedorService._mapProveedor preserva Distribuidor, Proveedor, Fabricante y Mayorista sin colapsar etiquetas', () => {
+  const dist = ProveedorService._mapProveedor({
+    idProveedor: 1,
+    nombre: 'Distri Norte',
+    idTipoProveedor: 2,
+    clasificacion: JSON.stringify(['Distribuidor']),
+    tipoProveedor: { idTipoProveedor: 2, nombre: 'Distribuidor' },
+    estado: 1
+  });
+  assert.equal(dist.tipoProveedor, 'Distribuidor');
+  assert.equal(dist.esDistribuidor, true);
+  assert.equal(dist.esProveedor, false);
+
+  const prov = ProveedorService._mapProveedor({
+    idProveedor: 2,
+    nombre: 'Prov Sur',
+    idTipoProveedor: 2,
+    clasificacion: JSON.stringify(['Proveedor']),
+    tipoProveedor: { idTipoProveedor: 2, nombre: 'Distribuidor' },
+    estado: 1
+  });
+  assert.equal(prov.tipoProveedor, 'Proveedor');
+  assert.equal(prov.esProveedor, true);
+  assert.equal(prov.esDistribuidor, false);
+
+  const fab = ProveedorService._mapProveedor({
+    idProveedor: 3,
+    nombre: 'Fab Central',
+    idTipoProveedor: 3,
+    clasificacion: 'Fabricante, Mayorista',
+    estado: 1
+  });
+  assert.equal(fab.esFabricante, true);
+  assert.equal(fab.esMayorista, true);
+  assert.equal(fab.tipoProveedor, 'Fabricante, Mayorista');
+});
+
+test('CompraService.cancelar valida fecha de hoy en Colombia, calcula IVA proporcional y maneja EN_ESPERA + CAMBIO_PRODUCTO + confirmarRecepcionDevolucion + confirmarReembolsoDevolucion', async () => {
+  const { Compra, Insumo, LoteInsumo } = models;
+  const origCompraFindByPk = Compra.findByPk;
+  const origInsumoFindByPk = Insumo.findByPk;
+  const origInsumoUpdate = Insumo.update;
+  const origLoteFindAll = LoteInsumo.findAll;
+  const origLoteUpdate = LoteInsumo.update;
+  const origLoteCreate = LoteInsumo.create;
+  const origTx = database.sequelize.transaction;
+  const origTzCreate = TrazabilidadService.create;
+  const origCompraGetById = CompraService.getById;
+
+  const hoyCol = getColombiaDateISO();
+  const insumoOrigen = { idInsumo: 10, nombre: 'Plátano', unidadMedida: 'Kg', stock: 20, stockMaximo: 100, estado: 1, eliminado: 0 };
+  const insumoReemplazo = { idInsumo: 20, nombre: 'Pan bolita', unidadMedida: 'Paquete', stock: 5, stockMaximo: 100, estado: 1, eliminado: 0 };
+  const compraMock = {
+    idCompra: 901,
+    numeroFactura: 'FAC-901',
+    estado: 'RECIBIDA',
+    motivoCancelacion: null,
+    detallesCancelacion: null,
+    fechaCancelacion: null,
+    usuarioCancelacionId: null,
+    proveedor: { idProveedor: 1, nombre: 'Carnes y Panes' },
+    detalles: [
+      { idInsumo: 10, cantidad: 10, precioUnitario: 2000, subtotal: 20000, iva: 3800, incluyeIva: 1, porcentajeIva: 19, insumo: insumoOrigen }
+    ],
+    lotes: [],
+    async save() {
+      return this;
+    }
+  };
+
+  const createdLotes = [];
+  try {
+    database.sequelize.transaction = async () => ({
+      LOCK: { UPDATE: 'UPDATE' },
+      commit: async () => {},
+      rollback: async () => {}
+    });
+    TrazabilidadService.create = async () => ({});
+    LoteInsumo.findAll = async () => [];
+    LoteInsumo.update = async () => [1];
+    LoteInsumo.create = async (payload) => {
+      createdLotes.push(payload);
+      return payload;
+    };
+    Compra.findByPk = async () => compraMock;
+    Insumo.findByPk = async (id) => (Number(id) === 10 ? insumoOrigen : Number(id) === 20 ? insumoReemplazo : null);
+    Insumo.update = async (values, opts) => {
+      const idIns = Number(opts?.where?.idInsumo);
+      if (idIns === 10 && values.stock !== undefined) insumoOrigen.stock = values.stock;
+      if (idIns === 20 && values.stock !== undefined) insumoReemplazo.stock = values.stock;
+      return [1];
+    };
+    CompraService.getById = async () => ({
+      idCompra: compraMock.idCompra,
+      estado: compraMock.estado,
+      detallesCancelacion: compraMock.detallesCancelacion
+    });
+
+    // Fecha pasada debe fallar
+    await assert.rejects(
+      () => CompraService.cancelar(901, {
+        motivo: 'Cambio',
+        detallesCancelacion: JSON.stringify({
+          fecha: '2020-01-01',
+          tipoOperacion: 'CAMBIO_PRODUCTO',
+          estadoMercancia: 'EN_PROCESO',
+          estadoDinero: 'PENDIENTE',
+          items: [{ idInsumo: 10, cantidadCancelada: 5, tipoAccion: 'CAMBIO', insumoReemplazoId: 20, cantidadReemplazo: 8 }]
+        })
+      }),
+      (err) => err.statusCode === 400 && /día de hoy/i.test(err.message)
+    );
+
+    // Registro EN_PROCESO -> compra pasa a EN_ESPERA sin mutar stock todavía, pero guarda IVA proporcional (3800 * 5/10 = 1900)
+    const resEspera = await CompraService.cancelar(901, {
+      motivo: 'Cambio a pan bolita',
+      usuarioId: 1,
+      detallesCancelacion: JSON.stringify({
+        fecha: hoyCol,
+        tipoOperacion: 'CAMBIO_PRODUCTO',
+        estadoMercancia: 'EN_PROCESO',
+        estadoDinero: 'PENDIENTE',
+        items: [{ idInsumo: 10, cantidadCancelada: 5, tipoAccion: 'CAMBIO', insumoReemplazoId: 20, cantidadReemplazo: 8 }]
+      })
+    });
+    assert.equal(resEspera.estado, 'EN_ESPERA');
+    assert.equal(insumoOrigen.stock, 20);
+    assert.equal(insumoReemplazo.stock, 5);
+    const savedDet = JSON.parse(compraMock.detallesCancelacion);
+    assert.equal(savedDet.subtotalRevertido, 10000);
+    assert.equal(savedDet.ivaRevertido, 1900);
+    assert.equal(savedDet.totalRevertidoConIva, 11900);
+
+    // Confirmar recepción -> descuenta Plátano (20 - 5 = 15), suma Pan bolita (5 + 8 = 13), crea lote y pasa a DEVUELTA_PARCIAL
+    const resRecepcion = await CompraService.confirmarRecepcionDevolucion(901, { usuarioId: 1 });
+    assert.equal(resRecepcion.estado, 'DEVUELTA_PARCIAL');
+    assert.equal(insumoOrigen.stock, 15);
+    assert.equal(insumoReemplazo.stock, 13);
+    assert.equal(resRecepcion.stockMovimientos.salidas.length, 1);
+    assert.equal(resRecepcion.stockMovimientos.entradas.length, 1);
+    assert.equal(resRecepcion.stockMovimientos.entradas[0].nombre, 'Pan bolita');
+    assert.equal(createdLotes.length, 1);
+    assert.equal(createdLotes[0].idInsumo, 20);
+
+    // Confirmar reembolso de dinero -> cierra ciclo de dinero
+    await CompraService.confirmarReembolsoDevolucion(901, { metodoReembolso: 'Transferencia', referencia: 'REF-123' });
+    const detFinal = JSON.parse(compraMock.detallesCancelacion);
+    assert.equal(detFinal.estadoDinero, 'REEMBOLSADO');
+    assert.equal(detFinal.cicloDineroCerrado, true);
+    assert.equal(detFinal.referenciaReembolso, 'REF-123');
+  } finally {
+    Compra.findByPk = origCompraFindByPk;
+    Insumo.findByPk = origInsumoFindByPk;
+    Insumo.update = origInsumoUpdate;
+    LoteInsumo.findAll = origLoteFindAll;
+    LoteInsumo.update = origLoteUpdate;
+    LoteInsumo.create = origLoteCreate;
+    database.sequelize.transaction = origTx;
+    TrazabilidadService.create = origTzCreate;
+    CompraService.getById = origCompraGetById;
   }
 });

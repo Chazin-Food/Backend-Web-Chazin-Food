@@ -82,4 +82,40 @@ const cancelarCompra = async (req, res, next) => {
   }
 };
 
-module.exports = { getCompras, getCompraById, createCompra, updateCompra, updateEstadoCompra, cancelarCompra };
+const confirmarRecepcionDevolucion = async (req, res, next) => {
+  try {
+    const usuarioId = req.user ? (req.user.idUsuario || req.user.id || req.user._id) : (req.body.usuarioId || null);
+    const compra = await CompraService.confirmarRecepcionDevolucion(req.params.id, {
+      usuarioId,
+      observaciones: req.body?.observaciones
+    });
+    res.json(compra);
+  } catch (error) {
+    next(error);
+  }
+};
+
+const confirmarReembolsoDevolucion = async (req, res, next) => {
+  try {
+    const usuarioId = req.user ? (req.user.idUsuario || req.user.id || req.user._id) : (req.body.usuarioId || null);
+    const compra = await CompraService.confirmarReembolsoDevolucion(req.params.id, {
+      usuarioId,
+      metodoReembolso: req.body?.metodoReembolso,
+      referencia: req.body?.referencia
+    });
+    res.json(compra);
+  } catch (error) {
+    next(error);
+  }
+};
+
+module.exports = {
+  getCompras,
+  getCompraById,
+  createCompra,
+  updateCompra,
+  updateEstadoCompra,
+  cancelarCompra,
+  confirmarRecepcionDevolucion,
+  confirmarReembolsoDevolucion
+};

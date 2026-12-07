@@ -1,6 +1,26 @@
 const { Proveedor, TipoProveedor, TipoDocumento, Insumo, Compra } = require('../../persistence/models');
 const { Sequelize, Op } = require('sequelize');
 
+function normalizeTipoProveedorLabel(raw) {
+  const low = String(raw || '').trim().toLowerCase();
+  if (low.includes('distrib')) return 'Distribuidor';
+  if (low.includes('fabri')) return 'Fabricante';
+  if (low.includes('prov')) return 'Proveedor';
+  if (low.includes('mayo')) return 'Mayorista';
+  return 'Mayorista';
+}
+
+function resolveIdTipoProveedor(idTipoProveedor, tipoProveedorLabel) {
+  const label = tipoProveedorLabel ? normalizeTipoProveedorLabel(tipoProveedorLabel) : null;
+  if (label === 'Distribuidor') return 2;
+  if (label === 'Fabricante') return 3;
+  if (label === 'Mayorista') return 1;
+  if (label === 'Proveedor') return 2; // Fallback seguro a FK existente si tipoproveedor solo tiene 1..3; el texto exacto se guarda en clasificacion
+  const num = Number(idTipoProveedor);
+  if (num === 1 || num === 2 || num === 3) return num;
+  return 1;
+}
+
 class ProveedorService {
   static async getTipos() {
     const [tiposProveedor, tiposDocumento] = await Promise.all([
@@ -129,15 +149,12 @@ class ProveedorService {
       }
     }
     if (!Array.isArray(clasificacionArr) || clasificacionArr.length === 0) {
-      const defaultTipo = p.tipoProveedor ? p.tipoProveedor.nombre : (p.idTipoProveedor === 2 ? 'Proveedor' : p.idTipoProveedor === 3 ? 'Fabricante' : 'Mayorista');
+      const defaultTipo = p.tipoProveedor
+        ? normalizeTipoProveedorLabel(p.tipoProveedor.nombre)
+        : (p.idTipoProveedor === 2 ? 'Distribuidor' : p.idTipoProveedor === 3 ? 'Fabricante' : p.idTipoProveedor === 4 ? 'Proveedor' : 'Mayorista');
       clasificacionArr = [defaultTipo];
     }
-    clasificacionArr = [...new Set(clasificacionArr.map(c => {
-      const low = String(c).toLowerCase();
-      if (low.includes('distrib') || low.includes('prov')) return 'Proveedor';
-      if (low.includes('fabri')) return 'Fabricante';
-      return 'Mayorista';
-    }))];
+    clasificacionArr = [...new Set(clasificacionArr.map(normalizeTipoProveedorLabel))];
 
     const tipoProvNombre = clasificacionArr.join(', ');
 
@@ -151,6 +168,7 @@ class ProveedorService {
       tipoProveedor: tipoProvNombre,
       tipoProveedorNombre: tipoProvNombre,
       esMayorista: clasificacionArr.includes('Mayorista'),
+      esDistribuidor: clasificacionArr.includes('Distribuidor'),
       esProveedor: clasificacionArr.includes('Proveedor'),
       esFabricante: clasificacionArr.includes('Fabricante'),
       idTipoDocumento: p.idTipoDocumento || (isJuridica ? 3 : 1),
@@ -221,13 +239,23 @@ class ProveedorService {
       }
     }
 
-    // Determinar idTipoProveedor (1: Mayorista, 2: Distribuidor, 3: Fabricante)
-    let parsedTipoProv = Number(idTipoProveedor);
-    if (!parsedTipoProv || isNaN(parsedTipoProv)) {
-      if (tipoProveedor === 'Distribuidor') parsedTipoProv = 2;
-      else if (tipoProveedor === 'Fabricante') parsedTipoProv = 3;
-      else parsedTipoProv = 1; // Mayorista
+    // Determinar idTipoProveedor y clasificación exacta (Mayorista, Distribuidor, Fabricante, Proveedor)
+    const rawClasif = data.tiposProveedor || data.clasificacion;
+    let clasifList = [];
+    if (Array.isArray(rawClasif) && rawClasif.length > 0) {
+      clasifList = rawClasif.map(normalizeTipoProveedorLabel);
+    } else if (typeof rawClasif === 'string' && rawClasif.trim()) {
+      clasifList = rawClasif.split(',').map(s => normalizeTipoProveedorLabel(s)).filter(Boolean);
+    } else if (tipoProveedor) {
+      clasifList = [normalizeTipoProveedorLabel(tipoProveedor)];
+    } else if (Number(idTipoProveedor)) {
+      const fallbackMap = { 1: 'Mayorista', 2: 'Distribuidor', 3: 'Fabricante', 4: 'Proveedor' };
+      clasifList = [fallbackMap[Number(idTipoProveedor)] || 'Mayorista'];
+    } else {
+      clasifList = ['Mayorista'];
     }
+    clasifList = [...new Set(clasifList)];
+    const parsedTipoProv = resolveIdTipoProveedor(idTipoProveedor, clasifList[0] || tipoProveedor);
 
     // Determinar idTipoDocumento y tipoPersona
     let parsedTipoDoc = Number(idTipoDocumento);
@@ -243,15 +271,8 @@ class ProveedorService {
       finalNombreContacto = nombre.trim();
     }
 
-    const estadoInt = (estado === undefined || estado === 'Activo' || estado === 1 || estado === '1') ? 1 : 0;
-
-    const rawClasif = data.tiposProveedor || data.clasificacion;
-    let clasificacionStr = null;
-    if (Array.isArray(rawClasif) && rawClasif.length > 0) {
-      clasificacionStr = JSON.stringify(rawClasif);
-    } else if (typeof rawClasif === 'string' && rawClasif.trim()) {
-      clasificacionStr = JSON.stringify(rawClasif.split(',').map(s => s.trim()).filter(Boolean));
-    }
+    const estadoInt = (estado === undefined || estado === 'Activo' || estado === 1 || estado === '1' || estado === true) ? 1 : 0;
+    const clasificacionStr = JSON.stringify(clasifList);
 
     const proveedor = await Proveedor.create({
       nombre: nombre.trim(),
@@ -343,23 +364,34 @@ class ProveedorService {
 
     // Actualizar tipo de proveedor y clasificacion (siempre editable)
     const rawClasif = data.tiposProveedor || data.clasificacion;
+    let updatedClasifList = null;
     if (rawClasif !== undefined) {
       if (Array.isArray(rawClasif) && rawClasif.length > 0) {
-        p.clasificacion = JSON.stringify(rawClasif);
+        updatedClasifList = [...new Set(rawClasif.map(normalizeTipoProveedorLabel))];
       } else if (typeof rawClasif === 'string' && rawClasif.trim()) {
-        p.clasificacion = JSON.stringify(rawClasif.split(',').map(s => s.trim()).filter(Boolean));
+        updatedClasifList = [...new Set(rawClasif.split(',').map(s => normalizeTipoProveedorLabel(s)).filter(Boolean))];
       }
+    } else if (tipoProveedor !== undefined && String(tipoProveedor).trim()) {
+      updatedClasifList = [normalizeTipoProveedorLabel(tipoProveedor)];
+    } else if (idTipoProveedor !== undefined && Number(idTipoProveedor)) {
+      const idMap = { 1: 'Mayorista', 2: 'Distribuidor', 3: 'Fabricante', 4: 'Proveedor' };
+      updatedClasifList = [idMap[Number(idTipoProveedor)] || 'Mayorista'];
     }
 
-    if (idTipoProveedor !== undefined) {
-      p.idTipoProveedor = Number(idTipoProveedor) || p.idTipoProveedor;
-    } else if (tipoProveedor !== undefined) {
-      if (tipoProveedor === 'Distribuidor' || tipoProveedor === 'Proveedor') p.idTipoProveedor = 2;
-      else if (tipoProveedor === 'Fabricante') p.idTipoProveedor = 3;
-      else if (tipoProveedor === 'Mayorista') p.idTipoProveedor = 1;
+    if (updatedClasifList && updatedClasifList.length > 0) {
+      p.clasificacion = JSON.stringify(updatedClasifList);
     }
 
-    if (estado !== undefined) p.estado = (estado === 'Activo' || estado === 1) ? 1 : 0;
+    if (tipoProveedor !== undefined || idTipoProveedor !== undefined || updatedClasifList) {
+      p.idTipoProveedor = resolveIdTipoProveedor(
+        idTipoProveedor,
+        (updatedClasifList && updatedClasifList[0]) || tipoProveedor
+      );
+    }
+
+    if (estado !== undefined) {
+      p.estado = (estado === 'Activo' || estado === 1 || estado === '1' || estado === true) ? 1 : 0;
+    }
 
     await p.save();
 

@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const InsumoService = require('../src/application/services/insumoService');
 const DevolucionService = require('../src/application/services/devolucionService');
 const VentaService = require('../src/application/services/ventaService');
+const { Venta } = require('../src/persistence/models');
 
 test('isLoteExpiredByDateOrState detecta vencimiento estricto (< hoy, vigente hasta fin del día) y respeta VENCIDO vs AGOTADO', () => {
   const today = '2026-11-13';
@@ -238,5 +239,90 @@ test('VentaService.formatVenta preserva total $0 y trazabilidad en órdenes de r
   assert.equal(formatted.telefono, '3101112233');
   assert.equal(formatted.productos.length, 1);
   assert.equal(formatted.productos[0].total, 0);
+});
+
+test('DevolucionService._crearOrdenReemplazoParaDevolucion conserva pedido vs entregado y especificaciones para el mismo usuario', async () => {
+  const origVentaFindByPk = Venta.findByPk;
+  const origVentaCreate = VentaService.create;
+  let capturedPayload = null;
+
+  try {
+    Venta.findByPk = async () => ({
+      idVenta: 777,
+      idCliente: 44,
+      tipoVenta: 'DOMICILIO',
+      origen: 'ONLINE',
+      observaciones: JSON.stringify({
+        codigoPedido: 'VEN-0777',
+        direccion: 'Calle 10 # 20-30',
+        telefono: '3001112233',
+        tipoEntrega: 'Domicilio',
+        especificaciones: 'Sin cebolla',
+        productos: [
+          { idProducto: 9, idVariante: 19, nombre: 'Hamburguesa Doble', cantidad: 1 }
+        ]
+      }),
+      cliente: {
+        idCliente: 44,
+        idUsuario: 88,
+        usuario: { idUsuario: 88, nombre: 'Carlos', apellidos: 'Ruiz', telefono: '3001112233' }
+      },
+      detalles: [
+        {
+          idDetalleVenta: 301,
+          idVariante: 19,
+          cantidad: 1,
+          variante: { idProducto: 9, producto: { idProducto: 9, nombre: 'Hamburguesa Doble', precio: 25000 } },
+          adiciones: []
+        }
+      ],
+      get() {
+        return this;
+      }
+    });
+
+    VentaService.create = async (payload) => {
+      capturedPayload = payload;
+      return { idVenta: 778, ...payload };
+    };
+
+    await DevolucionService._crearOrdenReemplazoParaDevolucion(
+      {
+        idDevolucion: 55,
+        idVenta: 777,
+        idCliente: 44,
+        motivo: 'Pedido incorrecto',
+        descripcion: 'Me enviaron otro producto distinto',
+        productosDevueltos: JSON.stringify([
+          {
+            idDetalleVenta: 301,
+            idVariante: 19,
+            idProducto: 9,
+            nombre: 'Hamburguesa Doble',
+            productoPedido: 'Hamburguesa Doble',
+            productoEntregado: 'Perro Sencillo',
+            especificacionesReemplazo: 'Bien asada y sin salsas',
+            cantidad: 1
+          }
+        ])
+      },
+      { idUsuario: 1 },
+      { especificacionesReposicion: 'Prioridad alta domicilio' }
+    );
+
+    assert.ok(capturedPayload);
+    assert.equal(capturedPayload.idUsuario, 88);
+    assert.equal(capturedPayload.idCliente, 44);
+    assert.equal(capturedPayload.total, 0);
+    assert.match(capturedPayload.especificaciones, /Pidió: Hamburguesa Doble/);
+    assert.match(capturedPayload.especificaciones, /Recibió: Perro Sencillo/);
+    assert.match(capturedPayload.especificaciones, /Bien asada y sin salsas/);
+    assert.match(capturedPayload.especificaciones, /Prioridad alta domicilio/);
+    assert.match(capturedPayload.detalles[0].observacion, /Entregado por error: Perro Sencillo/);
+    assert.match(capturedPayload.detalles[0].observacion, /Esp\. reposición: Bien asada y sin salsas/);
+  } finally {
+    Venta.findByPk = origVentaFindByPk;
+    VentaService.create = origVentaCreate;
+  }
 });
 

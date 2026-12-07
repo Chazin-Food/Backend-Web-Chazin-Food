@@ -27,10 +27,10 @@ function _validarCampos(data, esCreacion) {
   // Validación de Razón Social / Nombre (Ítem #71)
   if (esCreacion && (!nombre || !String(nombre).trim())) {
     errores.push({ campo: 'nombre', mensaje: 'El nombre o razón social del proveedor es obligatorio.' });
-  } else if (nombre !== undefined && String(nombre).trim() !== '') {
+  } else if (esCreacion && nombre !== undefined && String(nombre).trim() !== '') {
     const normNombre = String(nombre).trim();
-    if (normNombre.length < 2 || !/^[a-zA-Z0-9áéíóúÁÉÍÓÚñÑüÜ\s]+$/.test(normNombre)) {
-      errores.push({ campo: 'nombre', mensaje: 'La razón social / nombre solo puede contener letras, números y espacios (sin guiones ni caracteres especiales como -, ., &, @, #).' });
+    if (normNombre.length < 2 || !/^[a-zA-Z0-9áéíóúÁÉÍÓÚñÑüÜ\s.,&-]+$/.test(normNombre)) {
+      errores.push({ campo: 'nombre', mensaje: 'La razón social / nombre solo puede contener letras, números, espacios y signos básicos (.,&-).' });
     }
   }
 
@@ -38,7 +38,7 @@ function _validarCampos(data, esCreacion) {
   const docVal = finalDoc !== undefined ? String(finalDoc).trim() : '';
   if (esCreacion && !docVal) {
     errores.push({ campo: 'numeroDocumento', mensaje: 'El número de documento / NIT es obligatorio.' });
-  } else if (docVal) {
+  } else if (esCreacion && docVal) {
     if (!/^\d+$/.test(docVal)) {
       errores.push({ campo: 'numeroDocumento', mensaje: 'El número de documento solo puede contener dígitos numéricos, sin puntos ni guiones.' });
     } else if (docVal.length < 6 || docVal.length > 20) {
