@@ -32,7 +32,7 @@ const crearIntencionPagoAdicional = async (req, res, next) => {
     if (!currentUserId) {
       return res.status(401).json({ message: 'Debes iniciar sesión para realizar un pago adicional.' });
     }
-    const resultado = await WompiService.crearIntencionPagoAdicional(req.params.id, user);
+    const resultado = await WompiService.crearIntencionPagoAdicional(req.params.id, user, req.body || {});
     res.status(201).json(resultado);
   } catch (error) {
     if (error.statusCode) res.status(error.statusCode);

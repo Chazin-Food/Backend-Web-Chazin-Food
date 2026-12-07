@@ -460,7 +460,7 @@ class ProductService {
 
       const evaluateDirectInsumo = (ins) => {
         const bd = getInsumoBreakdown(ins);
-        if (!bd || bd.isInactive) return 0;
+        if (!bd || bd.isInactive || bd.isExpired) return 0;
         if (!bd.controlarStock) return 99;
         return Math.max(0, Math.floor(bd.stockVigente));
       };
@@ -491,9 +491,9 @@ class ProductService {
         if (!insumo) return 0;
 
         const breakdown = getInsumoBreakdown(insumo);
-        // Regla de inocuidad y control operativo: si CUALQUIER insumo de la receta está inactivo (estado === 0) o eliminado,
+        // Regla de inocuidad y control operativo: si CUALQUIER insumo de la receta está inactivo, eliminado o vencido,
         // el plato queda inmediatamente sin stock disponible (agotado: true), incluso si tenía stock o [SIN_CONTROL_STOCK].
-        if (!breakdown || breakdown.isInactive) {
+        if (!breakdown || breakdown.isInactive || breakdown.isExpired) {
           return 0;
         }
         if (!breakdown.controlarStock) {
@@ -543,7 +543,9 @@ class ProductService {
         nombre: rawIns.nombre,
         unidadMedida: rawIns.unidadMedida || 'und',
         stock: rawIns.stock,
-        stockVigente: bd ? (bd.isInactive ? 0 : bd.stockVigente) : Number(rawIns.stock || 0),
+        stockVigente: bd ? ((bd.isInactive || bd.isExpired) ? 0 : bd.stockVigente) : Number(rawIns.stock || 0),
+        stockVencido: bd ? bd.stockVencido : 0,
+        vencido: bd ? Boolean(bd.isExpired) : false,
         controlarStock: bd ? Boolean(bd.controlarStock) : true,
         precioUnitario: Number(rawIns.precioUnitario || 0)
       };
@@ -796,6 +798,18 @@ class ProductService {
 
         if (p.estado === 0) stockDisponible = 0;
 
+        const hasExpiredInsumoInBase = Boolean(
+          formattedBaseFicha &&
+          Array.isArray(formattedBaseFicha.detalles) &&
+          formattedBaseFicha.detalles.some((d) => Boolean(d?.insumo?.vencido))
+        );
+        const isProductExpired = Boolean(stockDisponible <= 0 && hasExpiredInsumoInBase);
+        const motivoAgotado = p.estado === 0
+          ? 'INACTIVO'
+          : isProductExpired
+            ? 'INSUMO_VENCIDO'
+            : (stockDisponible <= 0 ? 'AGOTADO' : null);
+
         const itemsComboFormatted = (p.itemsCombo || []).map(it => ({
           idDetalleCombo: it.idDetalleCombo,
           idCombo: it.idCombo,
@@ -823,6 +837,9 @@ class ProductService {
           imagen: sanitizeProductImageUrl(p.imagen),
           stock: stockDisponible,
           agotado: stockDisponible <= 0 || p.estado === 0,
+          vencido: isProductExpired,
+          tieneInsumoVencido: isProductExpired,
+          motivoAgotado,
           ventas: totalVentas,
           tieneVentas: totalVentas > 0,
           idCategoriaProducto: p.idCategoriaProducto,

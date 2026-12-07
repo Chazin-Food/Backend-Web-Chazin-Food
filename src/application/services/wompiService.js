@@ -307,10 +307,12 @@ class WompiService {
   }
 
   /**
-   * Crea una intención de pago Wompi exclusiva para el saldo adicional pendiente generado
-   * al añadir productos a un pedido ya pagado antes de pasar a producción.
+   * Crea una intención de pago Wompi exclusiva para una adición posterior al pago:
+   * - Si recibe `body.productos` (flujo inmediato sin "pagar después"), crea una factura/venta
+   *   INDEPENDIENTE solo por los productos nuevos y cobra estrictamente su monto.
+   * - Si se invoca sobre una venta heredada con `saldoPendienteAdicional`, mantiene soporte retrocompatible.
    */
-  static async crearIntencionPagoAdicional(ventaId, user) {
+  static async crearIntencionPagoAdicional(ventaId, user, body = {}) {
     const userId = user?.idUsuario || user?.id || user?._id;
     if (!userId) {
       const err = new Error('Usuario no autenticado para iniciar el pago adicional.');
@@ -331,7 +333,7 @@ class WompiService {
       const belongsByClient = cliente && Number(venta.idCliente) === Number(cliente.idCliente);
       const belongsByUser = Number(venta.idUsuario) === Number(userId);
       if (!belongsByClient && !belongsByUser) {
-        const err = new Error('No tienes permiso para pagar saldo adicional de este pedido.');
+        const err = new Error('No tienes permiso para pagar adiciones sobre este pedido.');
         err.statusCode = 403;
         throw err;
       }
@@ -341,6 +343,65 @@ class WompiService {
       const err = new Error('Este pedido se encuentra cancelado y no admite pagos adicionales.');
       err.statusCode = 409;
       throw err;
+    }
+
+    const rawProducts = Array.isArray(body?.productos) && body.productos.length > 0
+      ? body.productos
+      : Array.isArray(body?.detalles) && body.detalles.length > 0
+      ? body.detalles
+      : Array.isArray(body?.items) && body.items.length > 0
+      ? body.items
+      : [];
+
+    // Nuevo flujo de pago inmediato con facturación independiente (sin "Pagar después")
+    if (rawProducts.length > 0) {
+      const createdRes = await VentaService.agregarProductos(
+        ventaId,
+        { ...body, productos: rawProducts, pagoInmediato: 'WOMPI' },
+        user
+      );
+      const facturaAdic = createdRes?.facturaAdicional;
+      const facturaId = createdRes?.idFacturaAdicional || facturaAdic?.idVenta || facturaAdic?.id;
+      const totalAdic = Math.round(Number(facturaAdic?.total || 0));
+      if (!facturaId || !(totalAdic > 0)) {
+        const err = new Error('No se pudo calcular el valor de la factura adicional.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const timestamp = Date.now();
+      const randomSuffix = crypto.randomInt(1000, 9999);
+      const referencia = `CHAZIN-ADDINV-${facturaId}-${timestamp}-${randomSuffix}`;
+      const moneda = 'COP';
+      const montoEnCentavos = Math.round(totalAdic * 100);
+      const firma = this.generarFirmaIntegridad(referencia, montoEnCentavos, moneda);
+
+      const facturaRow = await Venta.findByPk(facturaId);
+      if (facturaRow) {
+        let fObs = {};
+        try { fObs = JSON.parse(facturaRow.observaciones || '{}'); } catch (_) { fObs = {}; }
+        fObs.wompiReference = referencia;
+        fObs.moneda = moneda;
+        fObs.esIntencionWompi = true;
+        fObs.montoEnCentavos = montoEnCentavos;
+        fObs.fechaIntencion = new Date().toISOString();
+        facturaRow.observaciones = JSON.stringify(fObs);
+        await facturaRow.save();
+      }
+
+      return {
+        success: true,
+        esPagoAdicional: true,
+        esFacturaIndependiente: true,
+        referencia,
+        montoEnCentavos,
+        moneda,
+        firma,
+        publicKey: process.env.WOMPI_PUBLIC_KEY,
+        ventaId: facturaId,
+        idVentaOriginal: Number(ventaId),
+        numeroVenta: facturaAdic?.numeroVenta || facturaAdic?.codigoPedido || `VEN-${String(facturaId).padStart(4, '0')}`
+      };
     }
 
     let obsObj = {};
@@ -606,7 +667,15 @@ class WompiService {
             observaciones: JSON.stringify(obsObj)
           });
 
-          await VentaService.registrarFidelidadUnaVez(ventaEncontrada.idVenta);
+          if (obsObj.esAdicionPedido && obsObj.idVentaOriginal) {
+            await VentaService.vincularFacturaAdicionalAPedido(ventaEncontrada.idVenta, {
+              txId: tx.id,
+              referencia,
+              metodoPagoDetalle: metodoPagoDetalle || metodoPagoTipoRaw || null
+            });
+          } else {
+            await VentaService.registrarFidelidadUnaVez(ventaEncontrada.idVenta);
+          }
           invalidateNamespaces(['ventas', 'productos', 'insumos', 'dashboard', 'produccion']);
         }
       } else if (estadoWompi === 'APPROVED' && !montoCoincide) {

@@ -160,8 +160,10 @@ function resolveCulinaryMaxPorPlato(insumo) {
 
 function formatAdicion(insumo, lotes = [], todayCol = getColombiaDateISO()) {
   const breakdown = computeInsumoStockBreakdown(insumo, lotes, todayCol);
-  const rawStockOperativo = !breakdown.isInactive
-    ? (breakdown.controlarStock ? breakdown.stockVigente : 99)
+  const isExpired = Boolean(breakdown.isExpired);
+  const isBlocked = Boolean(breakdown.isInactive || isExpired);
+  const rawStockOperativo = !isBlocked
+    ? (breakdown.controlarStock ? breakdown.stockVigente : 999)
     : 0;
 
   const insumoUnit = insumo.unidadMedida || 'und';
@@ -176,9 +178,18 @@ function formatAdicion(insumo, lotes = [], todayCol = getColombiaDateISO()) {
   }
   if (!(cantPorAdicion > 0)) cantPorAdicion = 1;
 
-  const porcionesDisponibles = breakdown.isInactive
+  const porcionesDisponibles = isBlocked
     ? 0
-    : (!breakdown.controlarStock ? 99 : Math.max(0, Math.floor((rawStockOperativo + 1e-6) / cantPorAdicion)));
+    : (!breakdown.controlarStock ? 999 : Math.max(0, Math.floor((rawStockOperativo + 1e-6) / cantPorAdicion)));
+
+  const isAgotado = isBlocked || (breakdown.controlarStock && porcionesDisponibles <= 0);
+  const motivoNoDisponible = breakdown.isInactive
+    ? 'INACTIVO'
+    : isExpired
+      ? 'VENCIDO'
+      : isAgotado
+        ? 'AGOTADO'
+        : null;
 
   return {
     idAdicion: insumo.idInsumo,
@@ -194,12 +205,16 @@ function formatAdicion(insumo, lotes = [], todayCol = getColombiaDateISO()) {
     controlarStock: breakdown.controlarStock,
     stockTotal: breakdown.stockTotal,
     stockVigente: breakdown.stockVigente,
-    agotado: breakdown.isInactive || (breakdown.controlarStock && porcionesDisponibles <= 0),
+    stockVencido: breakdown.stockVencido,
+    vencido: isExpired,
+    agotado: isAgotado,
+    motivoNoDisponible,
     unidadMedida: insumo.unidadMedida,
     porcionMinimaCantidad: porcionCant,
     porcionMinimaUnidad: porcionUnit,
     tamanioPaquete: insumo.tamanioPaquete || null,
-    maxPorPlato: resolveCulinaryMaxPorPlato(insumo),
+    // Sin límite gastronómico artificial: el único límite es el stock vigente disponible
+    maxPorPlato: porcionesDisponibles,
     estado: insumo.estado,
     esAdicion: 1,
     insumo: {

@@ -117,11 +117,21 @@ function computeInsumoStockBreakdown(insumo, lotes = [], todayCol = getColombiaD
     roundQty(Math.min(maxAfterExpiredLots, sumValidLots + untrackedValid))
   );
   const stockVencido = Math.max(0, roundQty(stockTotal - stockVigente));
-  const stockOperativo = isInactive ? 0 : stockVigente;
+  const hasExpiredLots = lotesVencidos.length > 0 || (directDateExpired && untrackedStock > EPSILON);
+  const isExpired = Boolean(
+    directDateExpired ||
+    (lotesVencidos.length > 0 && stockVigente <= EPSILON)
+  );
+  const stockOperativo = (isInactive || isExpired) ? 0 : stockVigente;
+  const isUnavailableForSale = Boolean(
+    isInactive || isExpired || (controlarStock && stockVigente <= EPSILON)
+  );
 
   return {
     controlarStock,
     isInactive,
+    isExpired,
+    isUnavailableForSale,
     stockTotal,
     stockVigente,
     stockVencido,
@@ -132,7 +142,7 @@ function computeInsumoStockBreakdown(insumo, lotes = [], todayCol = getColombiaD
     lotesVigentes: lotesVigentesFefo,
     lotesVencidos,
     hasLotes: rawLotes.length > 0,
-    hasExpiredLots: lotesVencidos.length > 0 || (directDateExpired && untrackedStock > EPSILON),
+    hasExpiredLots,
     directDateExpired
   };
 }

@@ -357,7 +357,17 @@ class ProduccionService {
         }
       }
 
-      const mappedOrders = ventas.map((v) => {
+      // Excluir facturas de adición ya consolidadas en la comanda del pedido padre (facturación independiente, 1 sola comanda de cocina)
+      const ventasParaCocina = ventas.filter((v) => {
+        if (!v?.observaciones || typeof v.observaciones !== 'string' || !v.observaciones.startsWith('{')) return true;
+        try {
+          const parsed = JSON.parse(v.observaciones);
+          if (parsed.esAdicionPedido && parsed.vinculadaACocinaOriginal) return false;
+        } catch (_) {}
+        return true;
+      });
+
+      const mappedOrders = ventasParaCocina.map((v) => {
         let obsObj = {};
         if (v.observaciones) {
           try {
@@ -972,6 +982,53 @@ class ProduccionService {
               observaciones: displayObsFallback,
               adiciones: p.adiciones || [],
               receta: fallbackReceta
+            });
+          }
+        }
+
+        // Consolidar en cocina los productos de facturas adicionales pagadas (sin duplicar tarjeta KDS ni alterar total de la factura original)
+        if (Array.isArray(obsObj.productosAdicionalesCocina) && obsObj.productosAdicionalesCocina.length > 0) {
+          for (const extraProd of obsObj.productosAdicionalesCocina) {
+            const qty = Math.max(1, Number(extraProd.cantidad) || 1);
+            totalItemsCount += qty;
+            const extraTag = extraProd.codigoFacturaAdicional ? `[Adición ${extraProd.codigoFacturaAdicional}]` : '[Adición]';
+            const extraObsRaw = String(extraProd.observaciones || '').trim();
+            const extraObsCombined = extraObsRaw ? `${extraTag} ${extraObsRaw}` : extraTag;
+            const extraPrepMin = inferProductPrepMinutes(extraProd.nombre || 'Producto', extraProd.receta?.tiempoPreparacionMin);
+            productosList.push({
+              id: extraProd.id || `${v.idVenta}-add-${productosList.length}`,
+              idProducto: extraProd.idProducto || null,
+              idVariante: extraProd.idVariante || null,
+              esVarianteBase: Boolean(extraProd.esVarianteBase),
+              varianteNombre: !extraProd.esVarianteBase ? sanitizeBrandProductName(extraProd.varianteNombre || '') || null : null,
+              varianteDescripcion: null,
+              varianteEspecificaciones: null,
+              especificacionesProducto: null,
+              varianteCambios: [],
+              esVarianteDeEvento: false,
+              ingredientesRemovidos: Array.isArray(extraProd.ingredientesRemovidos) ? extraProd.ingredientesRemovidos : [],
+              nombre: sanitizeBrandProductName(extraProd.nombre || extraProd.nombreProducto || 'Producto adicional'),
+              cantidad: qty,
+              cantidadFacturada: qty,
+              isPromo2x1: false,
+              precioUnitario: parseFloat(extraProd.precioUnitario || extraProd.precio || 0),
+              total: parseFloat(extraProd.total || 0),
+              observaciones: extraObsCombined,
+              adiciones: Array.isArray(extraProd.adiciones) ? extraProd.adiciones : [],
+              agregadoPostCreacion: true,
+              idFacturaAdicional: extraProd.idFacturaAdicional || null,
+              codigoFacturaAdicional: extraProd.codigoFacturaAdicional || null,
+              receta: {
+                idFichaTecnica: null,
+                idProducto: extraProd.idProducto || null,
+                idVariante: !extraProd.esVarianteBase ? (extraProd.idVariante || null) : null,
+                tiempoPreparacion: `${extraPrepMin} min`,
+                tiempoPreparacionMin: extraPrepMin,
+                rendimiento: `${qty} porción(es)`,
+                especificaciones: extraObsCombined,
+                ingredientes: [],
+                pasos: ['Preparar adición de pedido según receta estándar y servir junto con la orden principal']
+              }
             });
           }
         }

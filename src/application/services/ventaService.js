@@ -781,11 +781,14 @@ class VentaService {
       esDevolucion,
       idDevolucionAsociada: obsData.idDevolucionAsociada || null,
       codigoDevolucionAsociada: obsData.codigoDevolucionAsociada || null,
+      esAdicionPedido: Boolean(obsData.esAdicionPedido),
       idVentaOriginal: obsData.idVentaOriginal || null,
       codigoVentaOriginal: obsData.codigoVentaOriginal || null,
       telefono: obsData.telefono || obsData.celular || clienteUser?.telefono || null,
       saldoPendienteAdicional: Number(obsData.saldoPendienteAdicional || 0),
       pagosAdicionales: Array.isArray(obsData.pagosAdicionales) ? obsData.pagosAdicionales : [],
+      facturasAdicionales: Array.isArray(obsData.facturasAdicionales) ? obsData.facturasAdicionales : [],
+      productosAdicionalesCocina: Array.isArray(obsData.productosAdicionalesCocina) ? obsData.productosAdicionalesCocina : [],
       historialEdiciones: Array.isArray(obsData.historialEdiciones) ? obsData.historialEdiciones : [],
       estadoCocina: obsData.estadoCocina || null,
       productos,
@@ -1628,32 +1631,14 @@ class VentaService {
         }
 
         const rawAdics = Array.isArray(it.adiciones) ? it.adiciones : (Array.isArray(it.idAdiciones) ? it.idAdiciones : []);
-        const isSharedOrderItem = Boolean(it.esCombo || it.isCombo) || /\b(combo|pareja|familiar|compartir)\b/i.test(String(it.nombre || ''));
-        const maxTotalDishAdds = isSharedOrderItem ? 12 : 8;
-        let totalDishAddsCount = 0;
 
         for (const a of rawAdics) {
           const adId = typeof a === 'object' ? (a.idAdicion || a.idInsumo || a.id) : a;
           const adCant = typeof a === 'object' ? Math.max(1, Math.floor(Number(a.cantidad || 1))) : 1;
           if (!adId) continue;
           const insAd = await Insumo.findByPk(adId).catch(() => null);
-          const adNameNorm = normalizeTextForMatch(insAd?.nombre || a?.nombre || '');
-          const isSauceAd = /\b(salsa|mostaza|mayonesa|mayo|suero|guacamole|tartara|bbq|barbecue|heinz|rosada|aderezo|chimichurri|vinagreta|miel|chipotle|ajo|showy)\b/.test(adNameNorm) || (adNameNorm.includes('queso') && adNameNorm.includes('fundido'));
-          const isCheeseOrBacon = !isSauceAd && /\b(loncha|tajada|queso|cheddar|mozzarella|parmesano|provolone|sabana|suizo|tocineta|bacon|tocino|jamon)\b/.test(adNameNorm);
-          const maxAllowedForAd = (isCheeseOrBacon ? 4 : 3) + (isSharedOrderItem ? 1 : 0);
 
-          if (adCant > maxAllowedForAd) {
-            const err = new Error(`La adición "${insAd?.nombre || a?.nombre || adId}" supera el límite máximo permitido por plato (${maxAllowedForAd}).`);
-            err.statusCode = 400;
-            throw err;
-          }
-          totalDishAddsCount += adCant;
-          if (totalDishAddsCount > maxTotalDishAdds) {
-            const err = new Error(`El plato supera el máximo de ${maxTotalDishAdds} porciones de adiciones permitidas.`);
-            err.statusCode = 400;
-            throw err;
-          }
-
+          // Sin límite gastronómico artificial: el único límite de adiciones es la disponibilidad real de stock vigente
           const adPrice = insAd ? Math.max(0, Number(insAd.precioAdicion || 0)) : 0;
           serverAddsUnitTotal += adPrice * adCant;
           resolvedAdiciones.push({
@@ -1791,7 +1776,7 @@ class VentaService {
               const itPrice = Number(it.precioUnitario || it.precio || 0);
               const itQty = Number(it.cantidad || 1);
               const itAdds = Array.isArray(it.adiciones)
-                ? it.adiciones.reduce((s, a) => s + (Number(a.precio || a.precioUnitario || 0)), 0)
+                ? it.adiciones.reduce((s, a) => s + (Number(a.precio || a.precioUnitario || 0) * Math.max(1, Number(a.cantidad || 1))), 0)
                 : 0;
               return {
                 idProducto: it.idProducto || it.productoId || null,
@@ -2332,13 +2317,29 @@ class VentaService {
         }
 
         // Recolectar adiciones solicitadas para este detalle
-        const adicList = d.idAdiciones || d.adiciones || [];
+        // Priorizar siempre `d.adiciones` (objetos con `cantidad`) sobre `d.idAdiciones` (solo IDs legacy)
+        const adicList = (Array.isArray(d.adiciones) && d.adiciones.length > 0)
+          ? d.adiciones
+          : (Array.isArray(d.idAdiciones) && d.idAdiciones.length > 0 ? d.idAdiciones : []);
         const normalizedAdiciones = [];
         if (Array.isArray(adicList) && adicList.length > 0) {
+          const groupedAdiciones = new Map();
           for (const adItem of adicList) {
-            const adId = Number(typeof adItem === 'object' ? (adItem.id || adItem.idAdicion || adItem.idInsumo) : adItem);
+            const adId = Number(typeof adItem === 'object' ? (adItem.idAdicion || adItem.idInsumo || adItem.id) : adItem);
             const adCantidad = typeof adItem === 'object' ? Math.max(1, Math.floor(Number(adItem.cantidad) || 1)) : 1;
             if (!adId) continue;
+            const existing = groupedAdiciones.get(adId);
+            if (existing) {
+              existing.adCantidad += adCantidad;
+            } else {
+              groupedAdiciones.set(adId, {
+                adId,
+                adCantidad,
+                nombre: typeof adItem === 'object' && adItem.nombre ? adItem.nombre : `Adición #${adId}`
+              });
+            }
+          }
+          for (const { adId, adCantidad, nombre } of groupedAdiciones.values()) {
             normalizedAdiciones.push({ adId, adCantidad });
             allDemands.push({
               idInsumo: adId,
@@ -2346,7 +2347,7 @@ class VentaService {
               recipeUnit: null,
               multiplierQty: adCantidad * safeDetalleQty,
               sourceType: 'ADICION',
-              productName: typeof adItem === 'object' && adItem.nombre ? adItem.nombre : `Adición #${adId}`,
+              productName: nombre,
               parentProductName: prodDisplayName,
               productId: targetProductId,
               detailItem: d,
@@ -2582,6 +2583,21 @@ class VentaService {
             continue;
           }
 
+          // Bloquear insumos vencidos (fecha de vencimiento superada o todos los lotes vencidos), incluso sin control de stock
+          if (breakdown.isExpired) {
+            stockConflicts.push({
+              idInsumo: idIns,
+              insumoNombre: agg.insumo.nombre,
+              productos,
+              motivo: 'INSUMO_VENCIDO',
+              stockVigente: 0,
+              stockVencido: breakdown.stockVencido,
+              requerido: agg.totalRequired,
+              unidad: agg.unit
+            });
+            continue;
+          }
+
           // Verificar stock vigente suficiente (excluyendo lotes vencidos aunque no se hayan retirado manualmente)
           if (breakdown.controlarStock && breakdown.stockVigente + EPSILON < agg.totalRequired) {
             stockConflicts.push({
@@ -2608,7 +2624,7 @@ class VentaService {
           }));
           const uniqueAffectedNames = Array.from(new Set(sanitizedConflicts.flatMap(c => c.productos)));
           const hasOnlyInactive = sanitizedConflicts.every(c => c.motivo === 'INSUMO_INACTIVO');
-          const hasExpired = sanitizedConflicts.some(c => c.motivo === 'LOTES_VENCIDOS');
+          const hasExpired = sanitizedConflicts.some(c => c.motivo === 'LOTES_VENCIDOS' || c.motivo === 'INSUMO_VENCIDO');
 
           let message;
           if (uniqueAffectedNames.length === 1) {
@@ -2616,7 +2632,7 @@ class VentaService {
             if (hasOnlyInactive) {
               message = `No se puede completar la venta: "${targetName}" no está disponible porque uno de sus insumos se encuentra inactivo.`;
             } else if (hasExpired) {
-              message = `No se puede completar la venta: "${targetName}" está agotado (sin stock vigente disponible).`;
+              message = `No se puede completar la venta: "${targetName}" no está disponible porque tiene insumos vencidos (sin stock vigente).`;
             } else {
               message = `No se puede completar la venta: "${targetName}" está agotado o no tiene stock vigente suficiente para la cantidad solicitada.`;
             }
@@ -3103,7 +3119,11 @@ class VentaService {
                   if (!adId || !(adCant > 0)) continue;
                   const insumoAd = await Insumo.findByPk(adId);
                   if (insumoAd && !isInsumoNoStockControl(insumoAd)) {
-                    const totalAdRestaurar = adCant * itemQty;
+                    const insAdUnit = insumoAd.unidadMedida || 'und';
+                    const cantPorPorcion = Number(insumoAd.porcionMinimaCantidad || 0) > 0
+                      ? convertUnits(Number(insumoAd.porcionMinimaCantidad), insumoAd.porcionMinimaUnidad || insAdUnit, insAdUnit, insumoAd)
+                      : 1;
+                    const totalAdRestaurar = roundQty(cantPorPorcion * adCant * itemQty);
                     await restoreInsumoFefo(insumoAd, totalAdRestaurar, {
                       lotesConsumidos: consumePoolForRestore(insumoAd.idInsumo, totalAdRestaurar),
                       LoteInsumoModel: LoteInsumo,
@@ -3986,6 +4006,7 @@ class VentaService {
       DetalleVentaAdicion,
       LoteInsumo,
       Trazabilidad,
+      Pago,
       ComboProducto: CPModel
     } = require('../../persistence/models');
     const { Op } = require('sequelize');
@@ -4423,21 +4444,91 @@ class VentaService {
         const lotesIns = lockedLotesByInsumo.get(idIns) || [];
         const breakdown = computeInsumoStockBreakdown(agg.insumo, lotesIns, hoyColombia);
         if (breakdown.isInactive) {
-          stockConflicts.push({ idInsumo: idIns, productos: Array.from(agg.affectedProducts), motivo: 'INSUMO_INACTIVO' });
+          stockConflicts.push({ idInsumo: idIns, insumoNombre: agg.insumo.nombre, productos: Array.from(agg.affectedProducts), motivo: 'INSUMO_INACTIVO' });
+        } else if (breakdown.isExpired) {
+          stockConflicts.push({ idInsumo: idIns, insumoNombre: agg.insumo.nombre, productos: Array.from(agg.affectedProducts), motivo: 'INSUMO_VENCIDO' });
         } else if (breakdown.controlarStock && breakdown.stockVigente + EPSILON < agg.totalRequired) {
-          stockConflicts.push({ idInsumo: idIns, productos: Array.from(agg.affectedProducts), motivo: 'STOCK_INSUFICIENTE' });
+          stockConflicts.push({
+            idInsumo: idIns,
+            insumoNombre: agg.insumo.nombre,
+            productos: Array.from(agg.affectedProducts),
+            motivo: breakdown.stockVencido > EPSILON && breakdown.stockVigente <= EPSILON ? 'LOTES_VENCIDOS' : 'STOCK_INSUFICIENTE'
+          });
         }
       }
       if (stockConflicts.length > 0) {
         const affected = Array.from(new Set(stockConflicts.flatMap((c) => c.productos))).map((n) => `"${n}"`).join(', ');
-        const err = new Error(`Stock insuficiente para agregar ${affected} al pedido.`);
+        const hasExpired = stockConflicts.some((c) => c.motivo === 'INSUMO_VENCIDO' || c.motivo === 'LOTES_VENCIDOS');
+        const err = new Error(
+          hasExpired
+            ? `No se pueden agregar ${affected} porque contienen insumos vencidos o sin stock vigente.`
+            : `Stock insuficiente o agotado para agregar ${affected} al pedido.`
+        );
         err.statusCode = 409;
         err.code = 'INSUFFICIENT_STOCK';
         err.productosAgotados = stockConflicts;
         throw err;
       }
 
-      // Crear los nuevos detalles relacionales y formatear los ítems agregados para obsObj.productos
+      // Calcular montos EXCLUSIVOS de la adición (preservando el porcentaje de descuento original si existía)
+      const prevSubtotal = Number(lockedVenta.subtotal || 0);
+      const prevDescuento = Number(lockedVenta.descuentoAplicado || 0);
+      const prevRate = prevSubtotal > 0 && prevDescuento > 0 ? prevDescuento / prevSubtotal : 0;
+      const addedDescuento = prevRate > 0 ? Math.round(addedSubtotal * prevRate) : 0;
+      const addedNetTotal = Math.max(0, addedSubtotal - addedDescuento);
+
+      const now = new Date();
+      const formattedHorario = formatColombiaTime(now);
+      const codigoOriginal = obsObj.codigoPedido || `VEN-${String(lockedVenta.idVenta).padStart(4, '0')}`;
+      const isWompiImmediate = String(data.pagoInmediato || '').toUpperCase().trim() === 'WOMPI';
+      const metodoPagoInmediato = isWompiImmediate
+        ? 'Wompi'
+        : (String(data.metodoPago || data.metodo || obsObj.metodoPago || 'Efectivo').trim() || 'Efectivo');
+      const actorId = requestUser?.idUsuario || requestUser?.id || lockedVenta.idUsuario || null;
+      const actorName = requestUser
+        ? `${requestUser.nombre || ''} ${requestUser.apellidos || ''}`.trim() || requestUser.email || 'Sistema'
+        : 'Sistema';
+
+      // Generar SIEMPRE una factura/venta INDEPENDIENTE por el pago adicional (sin sumarse al total del pago anterior ni dejar "pagar después")
+      const nuevaFacturaObsBase = {
+        esAdicionPedido: true,
+        idVentaOriginal: lockedVenta.idVenta,
+        codigoVentaOriginal: codigoOriginal,
+        tipoEntrega: obsObj.tipoEntrega || (String(lockedVenta.tipoVenta || '').toUpperCase() === 'DOMICILIO' ? 'Domicilio' : 'En Mesa'),
+        direccion: obsObj.direccion || null,
+        telefono: obsObj.telefono || obsObj.celular || null,
+        clienteNombre: obsObj.clienteNombre || null,
+        clienteDocumento: obsObj.clienteDocumento || null,
+        horario: formattedHorario,
+        metodoPago: metodoPagoInmediato,
+        estadoPago: isWompiImmediate ? 'Pendiente' : 'Pagado',
+        estadoAprobacion: isWompiImmediate ? 'PENDIENTE' : 'APROBADO',
+        esIntencionWompi: isWompiImmediate,
+        vinculadaACocinaOriginal: !isWompiImmediate,
+        descuentoPorcentaje: prevRate > 0 ? Math.round(prevRate * 100) : Number(obsObj.descuentoPorcentaje || 0),
+        productos: [],
+        lotesConsumidos: []
+      };
+
+      const nuevaFactura = await Venta.create({
+        idUsuario: actorId || lockedVenta.idUsuario,
+        idCliente: lockedVenta.idCliente || null,
+        tipoVenta: lockedVenta.tipoVenta || 'DOMICILIO',
+        origen: isWompiImmediate ? 'ONLINE' : (lockedVenta.origen || 'POS'),
+        fechaVenta: now,
+        subtotal: Math.round(addedSubtotal),
+        descuentoAplicado: Math.round(addedDescuento),
+        total: Math.round(addedNetTotal),
+        estadoEntrega: isWompiImmediate ? 'PENDIENTE' : (lockedVenta.estadoEntrega || 'PENDIENTE'),
+        estadoAprobacion: isWompiImmediate ? 'PENDIENTE' : 'APROBADO',
+        tiempoEstimadoEntrega: lockedVenta.tiempoEstimadoEntrega || null,
+        observaciones: JSON.stringify(nuevaFacturaObsBase)
+      }, { transaction: t });
+
+      const codigoNuevaFactura = `VEN-${String(nuevaFactura.idVenta).padStart(4, '0')}`;
+      nuevaFacturaObsBase.codigoPedido = codigoNuevaFactura;
+
+      // Crear los detalles relacionales en la NUEVA factura independiente
       const newlyFormattedObsProducts = [];
       for (let prepIdx = 0; prepIdx < preparedDetails.length; prepIdx++) {
         const item = preparedDetails[prepIdx];
@@ -4460,7 +4551,7 @@ class VentaService {
 
         if (chosenVarianteId) {
           const createdDetalle = await DetalleVentaProducto.create({
-            idVenta: lockedVenta.idVenta,
+            idVenta: nuevaFactura.idVenta,
             idVariante: chosenVarianteId,
             cantidad: safeDetalleQty,
             precioUnitario: safeDetalleUnit,
@@ -4492,13 +4583,14 @@ class VentaService {
           observaciones: customNote,
           ingredientesRemovidos: mergedAddedRemoved,
           adiciones: pricedDetail.adiciones,
-          agregadoPostCreacion: true
+          agregadoPostCreacion: true,
+          idFacturaAdicional: nuevaFactura.idVenta,
+          codigoFacturaAdicional: codigoNuevaFactura
         });
       }
 
-      // Descontar inventario FEFO
+      // Descontar inventario FEFO (atado a la nueva factura)
       const newLotesConsumidos = [];
-      const actorId = requestUser?.idUsuario || requestUser?.id || lockedVenta.idUsuario || null;
       for (const dm of activeDemands) {
         const insumo = dm.insumo;
         if (!insumo || isInsumoNoStockControl(insumo)) continue;
@@ -4515,11 +4607,11 @@ class VentaService {
           await Trazabilidad.create({
             tipo: dm.trazabilidadTipo || 'CONSUMO_VENTA',
             entidadNombre: insumo.nombre,
-            detalle: dm.trazabilidadDetalleFn(dm.totalADescontar, dm.insumoUnit, insumo.nombre, lockedVenta.idVenta),
+            detalle: dm.trazabilidadDetalleFn(dm.totalADescontar, dm.insumoUnit, insumo.nombre, nuevaFactura.idVenta),
             idInsumo: insumo.idInsumo,
             tipoMovimiento: 'SALIDA',
             cantidad: dm.totalADescontar,
-            motivo: dm.trazabilidadMotivoFn ? dm.trazabilidadMotivoFn(lockedVenta.idVenta) : `Adición a Venta #${lockedVenta.idVenta}`,
+            motivo: dm.trazabilidadMotivoFn ? dm.trazabilidadMotivoFn(nuevaFactura.idVenta) : `Adición Factura #${nuevaFactura.idVenta} (Pedido #${lockedVenta.idVenta})`,
             usuarioId: actorId
           }, { transaction: t });
         } catch (tzErr) {
@@ -4527,70 +4619,202 @@ class VentaService {
         }
       }
 
-      // Recalcular totales conservando el porcentaje de descuento original si existía
-      const prevSubtotal = Number(lockedVenta.subtotal || 0);
-      const prevDescuento = Number(lockedVenta.descuentoAplicado || 0);
-      const prevRate = prevSubtotal > 0 && prevDescuento > 0 ? prevDescuento / prevSubtotal : 0;
-      const addedDescuento = prevRate > 0 ? Math.round(addedSubtotal * prevRate) : 0;
-      const newSubtotal = Math.round(prevSubtotal + addedSubtotal);
-      const newDescuento = Math.round(prevDescuento + addedDescuento);
-      const newTotal = Math.max(0, newSubtotal - newDescuento);
-      const addedNetTotal = Math.max(0, addedSubtotal - addedDescuento);
+      nuevaFacturaObsBase.productos = newlyFormattedObsProducts;
+      nuevaFacturaObsBase.lotesConsumidos = newLotesConsumidos;
+      nuevaFactura.observaciones = JSON.stringify(nuevaFacturaObsBase);
+      await nuevaFactura.save({ transaction: t });
 
-      const existingObsProductos = Array.isArray(obsObj.productos) ? obsObj.productos : [];
-      obsObj.productos = [...existingObsProductos, ...newlyFormattedObsProducts];
+      // Si es pago inmediato en caja/POS/admin (NO pendiente de Wompi), registrar su Pago independiente y vincular a cocina del pedido padre sin alterar el total original
+      if (!isWompiImmediate) {
+        try {
+          await Pago.create({
+            idVenta: nuevaFactura.idVenta,
+            metodoPago: metodoPagoInmediato,
+            referenciaExterna: data.referencia || codigoNuevaFactura,
+            monto: Math.round(addedNetTotal),
+            fechaPago: now,
+            estado: 'APROBADO'
+          }, { transaction: t });
+        } catch (pagoErr) {
+          console.warn('No se pudo registrar registro en tabla pago para factura adicional:', pagoErr.message);
+        }
 
-      if (newLotesConsumidos.length > 0) {
-        obsObj.lotesConsumidos = [
-          ...(Array.isArray(obsObj.lotesConsumidos) ? obsObj.lotesConsumidos : []),
-          ...newLotesConsumidos
-        ];
-      }
-
-      const now = new Date();
-      const formattedHorario = formatColombiaTime(now);
-      if (!Array.isArray(obsObj.historialEdiciones)) obsObj.historialEdiciones = [];
-      obsObj.historialEdiciones.push({
-        fecha: now.toISOString(),
-        hora: formattedHorario,
-        usuario: requestUser ? `${requestUser.nombre || ''} ${requestUser.apellidos || ''}`.trim() || requestUser.email : 'Sistema',
-        itemsAgregados: newlyFormattedObsProducts.reduce((s, p) => s + Number(p.cantidad || 1), 0),
-        montoAdicional: addedNetTotal
-      });
-
-      // Si el pedido ya estaba pagado (ej. Wompi/POS), registrar saldo pendiente adicional por los ítems agregados
-      const wasAlreadyPaid =
-        String(obsObj.estadoPago || '').toLowerCase() === 'pagado' ||
-        Boolean(obsObj.wompiTransactionId) ||
-        String(lockedVenta.estadoAprobacion || '').toUpperCase() === 'APROBADO' ||
-        String(obsObj.estadoAprobacion || '').toUpperCase() === 'APROBADO';
-      if (wasAlreadyPaid && addedNetTotal > 0) {
-        obsObj.saldoPendienteAdicional = Number(obsObj.saldoPendienteAdicional || 0) + addedNetTotal;
-      }
-
-      // Recalcular tiempo estimado automático si no estaba en modo manual
-      if (String(obsObj.modoTiempoEntrega || '').toUpperCase() !== 'MANUAL') {
-        const updatedEst = computeHybridDeliveryEstimate({
-          productos: obsObj.productos,
-          tipoEntrega: obsObj.tipoEntrega || (String(lockedVenta.tipoVenta || '').toUpperCase() === 'DOMICILIO' ? 'Domicilio' : 'En Mesa'),
-          estadoEntrega: lockedVenta.estadoEntrega,
-          estadoCocina: obsObj.estadoCocina
+        if (!Array.isArray(obsObj.facturasAdicionales)) obsObj.facturasAdicionales = [];
+        obsObj.facturasAdicionales.push({
+          idVenta: nuevaFactura.idVenta,
+          codigoPedido: codigoNuevaFactura,
+          subtotal: Math.round(addedSubtotal),
+          descuentoAplicado: Math.round(addedDescuento),
+          total: Math.round(addedNetTotal),
+          metodoPago: metodoPagoInmediato,
+          estadoPago: 'Pagado',
+          fecha: now.toISOString(),
+          hora: formattedHorario,
+          usuario: actorName,
+          itemsCount: newlyFormattedObsProducts.reduce((s, p) => s + Number(p.cantidad || 1), 0),
+          productos: newlyFormattedObsProducts
         });
-        obsObj.tiempoEstimadoEntrega = updatedEst.effectiveEstimate;
-        lockedVenta.tiempoEstimadoEntrega = updatedEst.effectiveEstimate;
+
+        if (!Array.isArray(obsObj.productosAdicionalesCocina)) obsObj.productosAdicionalesCocina = [];
+        obsObj.productosAdicionalesCocina.push(...newlyFormattedObsProducts);
+
+        if (!Array.isArray(obsObj.historialEdiciones)) obsObj.historialEdiciones = [];
+        obsObj.historialEdiciones.push({
+          fecha: now.toISOString(),
+          hora: formattedHorario,
+          usuario: actorName,
+          itemsAgregados: newlyFormattedObsProducts.reduce((s, p) => s + Number(p.cantidad || 1), 0),
+          montoAdicional: Math.round(addedNetTotal),
+          idFacturaAdicional: nuevaFactura.idVenta,
+          codigoFacturaAdicional: codigoNuevaFactura
+        });
+
+        // Recalcular tiempo estimado automático considerando los nuevos productos para cocina
+        if (String(obsObj.modoTiempoEntrega || '').toUpperCase() !== 'MANUAL') {
+          const allKitchenProds = [
+            ...(Array.isArray(obsObj.productos) ? obsObj.productos : []),
+            ...obsObj.productosAdicionalesCocina
+          ];
+          const updatedEst = computeHybridDeliveryEstimate({
+            productos: allKitchenProds,
+            tipoEntrega: obsObj.tipoEntrega || (String(lockedVenta.tipoVenta || '').toUpperCase() === 'DOMICILIO' ? 'Domicilio' : 'En Mesa'),
+            estadoEntrega: lockedVenta.estadoEntrega,
+            estadoCocina: obsObj.estadoCocina
+          });
+          obsObj.tiempoEstimadoEntrega = updatedEst.effectiveEstimate;
+          lockedVenta.tiempoEstimadoEntrega = updatedEst.effectiveEstimate;
+        }
+
+        // NO modificar lockedVenta.subtotal, lockedVenta.descuentoAplicado ni lockedVenta.total (facturas independientes)
+        lockedVenta.observaciones = JSON.stringify(obsObj);
+        await lockedVenta.save({ transaction: t });
       }
 
-      lockedVenta.subtotal = newSubtotal;
-      lockedVenta.descuentoAplicado = newDescuento;
-      lockedVenta.total = newTotal;
-      lockedVenta.observaciones = JSON.stringify(obsObj);
-      await lockedVenta.save({ transaction: t });
-
-      return lockedVenta.idVenta;
+      return { parentId: lockedVenta.idVenta, facturaAdicionalId: nuevaFactura.idVenta, isWompiImmediate };
     });
 
     invalidateNamespaces(['ventas', 'productos', 'insumos', 'insumos-preparados', 'adiciones', 'dashboard', 'produccion']);
-    return this.getById(updatedVentaId);
+    const [parentVentaFormatted, facturaAdicionalFormatted] = await Promise.all([
+      this.getById(updatedVentaId.parentId),
+      this.getById(updatedVentaId.facturaAdicionalId)
+    ]);
+    return {
+      ...(parentVentaFormatted || {}),
+      venta: parentVentaFormatted,
+      facturaAdicional: facturaAdicionalFormatted,
+      idFacturaAdicional: updatedVentaId.facturaAdicionalId,
+      pendientePagoWompi: updatedVentaId.isWompiImmediate
+    };
+  }
+
+  /**
+   * Vincula una factura adicional ya aprobada (ej. tras aprobación en Wompi) al pedido padre
+   * para consolidar la preparación en cocina y mostrar el historial de facturas independientes
+   * SIN sumar el monto adicional al total de la factura original.
+   */
+  static async vincularFacturaAdicionalAPedido(idFacturaAdicional, { txId = null, referencia = null, metodoPagoDetalle = null } = {}) {
+    const { Pago } = require('../../persistence/models');
+    const factura = await Venta.findByPk(idFacturaAdicional);
+    if (!factura) return null;
+
+    let fObs = {};
+    try {
+      fObs = typeof factura.observaciones === 'string' && factura.observaciones.startsWith('{')
+        ? JSON.parse(factura.observaciones)
+        : {};
+    } catch (_) {
+      fObs = {};
+    }
+    if (!fObs.esAdicionPedido || !fObs.idVentaOriginal) return null;
+
+    const parent = await Venta.findByPk(fObs.idVentaOriginal);
+    if (!parent) return null;
+
+    let pObs = {};
+    try {
+      pObs = typeof parent.observaciones === 'string' && parent.observaciones.startsWith('{')
+        ? JSON.parse(parent.observaciones)
+        : {};
+    } catch (_) {
+      pObs = {};
+    }
+
+    const codigoNuevaFactura = fObs.codigoPedido || `VEN-${String(factura.idVenta).padStart(4, '0')}`;
+    const alreadyLinked = Array.isArray(pObs.facturasAdicionales) &&
+      pObs.facturasAdicionales.some((fa) => Number(fa.idVenta) === Number(factura.idVenta));
+
+    if (!alreadyLinked) {
+      const now = new Date();
+      const horaAhora = formatColombiaTime(now);
+      const addedProds = Array.isArray(fObs.productos) ? fObs.productos : [];
+      const metodoFinal = metodoPagoDetalle ? `Wompi (${metodoPagoDetalle})` : (fObs.metodoPago || 'Wompi');
+
+      try {
+        const existingPago = await Pago.findOne({ where: { idVenta: factura.idVenta } }).catch(() => null);
+        if (!existingPago) {
+          await Pago.create({
+            idVenta: factura.idVenta,
+            metodoPago: fObs.metodoPago || 'Wompi',
+            referenciaExterna: referencia || txId || codigoNuevaFactura,
+            monto: Math.round(Number(factura.total || 0)),
+            fechaPago: now,
+            estado: 'APROBADO'
+          });
+        }
+      } catch (pagoErr) {
+        console.warn('No se pudo registrar pago independiente de Wompi:', pagoErr.message);
+      }
+
+      if (!Array.isArray(pObs.facturasAdicionales)) pObs.facturasAdicionales = [];
+      pObs.facturasAdicionales.push({
+        idVenta: factura.idVenta,
+        codigoPedido: codigoNuevaFactura,
+        subtotal: Math.round(Number(factura.subtotal || 0)),
+        descuentoAplicado: Math.round(Number(factura.descuentoAplicado || 0)),
+        total: Math.round(Number(factura.total || 0)),
+        metodoPago: metodoFinal,
+        referencia: referencia || null,
+        txId: txId || null,
+        estadoPago: 'Pagado',
+        fecha: now.toISOString(),
+        hora: horaAhora,
+        itemsCount: addedProds.reduce((s, p) => s + Number(p.cantidad || 1), 0),
+        productos: addedProds
+      });
+
+      if (!Array.isArray(pObs.productosAdicionalesCocina)) pObs.productosAdicionalesCocina = [];
+      pObs.productosAdicionalesCocina.push(...addedProds.map((item) => ({
+        ...item,
+        agregadoPostCreacion: true,
+        idFacturaAdicional: factura.idVenta,
+        codigoFacturaAdicional: codigoNuevaFactura
+      })));
+
+      if (!Array.isArray(pObs.historialEdiciones)) pObs.historialEdiciones = [];
+      pObs.historialEdiciones.push({
+        fecha: now.toISOString(),
+        hora: horaAhora,
+        usuario: fObs.clienteNombre || 'Cliente (Wompi)',
+        itemsAgregados: addedProds.reduce((s, p) => s + Number(p.cantidad || 1), 0),
+        montoAdicional: Math.round(Number(factura.total || 0)),
+        idFacturaAdicional: factura.idVenta,
+        codigoFacturaAdicional: codigoNuevaFactura
+      });
+
+      parent.observaciones = JSON.stringify(pObs);
+      await parent.save();
+    }
+
+    if (!fObs.vinculadaACocinaOriginal) {
+      fObs.vinculadaACocinaOriginal = true;
+      fObs.estadoPago = 'Pagado';
+      fObs.estadoAprobacion = 'APROBADO';
+      factura.observaciones = JSON.stringify(fObs);
+      await factura.save();
+    }
+
+    invalidateNamespaces(['ventas', 'dashboard', 'produccion']);
+    return this.getById(factura.idVenta);
   }
 }
 
