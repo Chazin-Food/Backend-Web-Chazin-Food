@@ -3,7 +3,8 @@ const ProductService = require('../../application/services/productService');
 const getProducts = async (req, res, next) => {
   try {
     const onlyActiveVariants = req.query?.soloActivas === 'true' || req.query?.soloActivas === '1';
-    const products = await ProductService.getProducts({ onlyActiveVariants });
+    const tipoProducto = req.query?.tipoProducto || null;
+    const products = await ProductService.getProducts({ onlyActiveVariants, tipoProducto });
     res.json(products);
   } catch (error) {
     if (error.statusCode) res.status(error.statusCode);

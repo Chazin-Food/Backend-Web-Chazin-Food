@@ -1174,10 +1174,10 @@ async function ensurePreciosRealesInsumosYStock() {
       { id: 1, precio: 2500, unidad: 'und' },
       { id: 2, precio: 9500, unidad: 'paq' },
       { id: 5, precio: 3800, unidad: 'kg' },
-      { id: 7, precio: 6500, unidad: 'Unidad' },
+      { id: 7, precio: 6500, unidad: 'und' },
       { id: 8, precio: 2200, unidad: 'und' },
-      { id: 9, precio: 30000, unidad: 'Kg' },
-      { id: 10, precio: 4000, unidad: 'Kg' },
+      { id: 9, precio: 30000, unidad: 'kg' },
+      { id: 10, precio: 4000, unidad: 'kg' },
       { id: 12, precio: 2000, unidad: 'und' },
       { id: 13, precio: 1400, unidad: 'und' },
       { id: 14, precio: 28000, unidad: 'kg' },
@@ -1212,7 +1212,7 @@ async function ensurePreciosRealesInsumosYStock() {
       { id: 43, precio: 18000, unidad: 'kg' },
       { id: 44, precio: 11000, unidad: 'kg' },
       { id: 45, precio: 12000, unidad: 'kg' },
-      { id: 47, precio: 2100, unidad: 'Unidad' },
+      { id: 47, precio: 2100, unidad: 'und' },
       { id: 48, precio: 2100, unidad: 'und' },
       { id: 49, precio: 2400, unidad: 'und' },
       { id: 50, precio: 1800, unidad: 'und' },
@@ -1390,7 +1390,7 @@ async function ensureZanahoriaInsumoReal() {
         await sequelize.query(
           `UPDATE \`insumo\`
            SET \`nombre\` = 'Zanahoria Fresca',
-               \`unidadMedida\` = 'Kg',
+               \`unidadMedida\` = 'kg',
                \`precioUnitario\` = 3200,
                \`stock\` = 4,
                \`stockMinimo\` = 5,
@@ -1774,6 +1774,204 @@ async function ensureUsuarioRolSchema() {
   }
 }
 
+let _productInventoryDomainSchemaPromise = null;
+
+/**
+ * Asegura de forma idempotente las columnas `tipoProducto` ('ELABORADO'|'REVENTA'|'COMBO')
+ * e `idInsumoInventario` (FK lógica al SKU de inventario en `insumo`) en la tabla `producto`.
+ */
+async function ensureProductInventoryDomainSchema() {
+  const sequelize = connectDB.sequelize;
+  try {
+    const [tipoCols] = await sequelize.query("SHOW COLUMNS FROM `producto` LIKE 'tipoProducto'");
+    if (!tipoCols || tipoCols.length === 0) {
+      await sequelize.query(
+        "ALTER TABLE `producto` ADD COLUMN `tipoProducto` VARCHAR(20) NOT NULL DEFAULT 'ELABORADO' AFTER `configuracionCombo`"
+      );
+      console.log('[DB Migration] Columna tipoProducto agregada a tabla producto');
+    }
+
+    const [insCols] = await sequelize.query("SHOW COLUMNS FROM `producto` LIKE 'idInsumoInventario'");
+    if (!insCols || insCols.length === 0) {
+      await sequelize.query(
+        "ALTER TABLE `producto` ADD COLUMN `idInsumoInventario` INT NULL DEFAULT NULL AFTER `tipoProducto`"
+      );
+      console.log('[DB Migration] Columna idInsumoInventario agregada a tabla producto');
+    }
+  } catch (err) {
+    console.warn('[DB Migration] ⚠️ Error asegurando esquema tipoProducto/idInsumoInventario en producto:', err.message);
+  }
+}
+
+async function ensureProductInventoryDomainSchemaOnce() {
+  if (!_productInventoryDomainSchemaPromise) {
+    _productInventoryDomainSchemaPromise = ensureProductInventoryDomainSchema().catch(() => {
+      _productInventoryDomainSchemaPromise = null;
+    });
+  }
+  return _productInventoryDomainSchemaPromise;
+}
+
+/**
+ * Migración idempotente de saneamiento de inventario, unidades y clasificación Insumo vs Reventa:
+ * 1) Normaliza unidades de medida ('Unidad'->'und', 'Kg'->'kg', 'Paquete'->'paq', 'g'->'gr', 'L'->'lt', 'porcion'->'porción')
+ *    en `insumo`, `insumopreparado`, `detallefichainsumo`, `detalleinsumopreparadoinsumo` y `variante_insumo`.
+ * 2) Reasigna bebidas embotelladas mal clasificadas en categorías de cocina (ej. cat 4 Salsas y Aderezos) a `Bebidas Embotelladas`.
+ * 3) Marca bebidas embotelladas comerciales en `insumo` como `esProducto = 1` (PRODUCTO_REVENTA) y completa `precioVenta` si es 0.
+ * 4) Clasifica `producto.tipoProducto` ('COMBO' | 'REVENTA' | 'ELABORADO') y vincula `producto.idInsumoInventario`.
+ */
+async function sanitizeUnitsAndResaleClassification() {
+  const sequelize = connectDB.sequelize;
+  const { normalizeUnit, isCommercialBottledDrinkName } = require('./unitUtils');
+  const { isDrinkInsumoOrProduct, resolveDrinkInsumoWithSize } = require('./brandAndDrinkUtils');
+
+  try {
+    await ensureInsumoVentaProductoSchema();
+    await ensureProductInventoryDomainSchema();
+
+    // 1. Normalizar unidades en tablas de inventario y recetas
+    const tablesToNormalize = [
+      { table: 'insumo', pk: 'idInsumo', cols: ['unidadMedida', 'porcionMinimaUnidad'] },
+      { table: 'insumopreparado', pk: 'id', cols: ['unidadMedida', 'unidadRendimiento', 'porcionMinimaUnidad'] },
+      { table: 'detallefichainsumo', pk: 'idDetalleFicha', cols: ['unidadMedida'] },
+      { table: 'detalleinsumopreparadoinsumo', pk: 'idDetalle', cols: ['unidadMedida'] },
+      { table: 'variante_insumo', pk: 'idVarianteInsumo', cols: ['unidadMedida'] }
+    ];
+
+    for (const spec of tablesToNormalize) {
+      try {
+        const selectCols = [spec.pk, ...spec.cols].map((c) => `\`${c}\``).join(', ');
+        const [rows] = await sequelize.query(`SELECT ${selectCols} FROM \`${spec.table}\``);
+        for (const row of rows || []) {
+          const updates = [];
+          const replacements = [];
+          for (const col of spec.cols) {
+            const raw = row[col];
+            if (raw === null || raw === undefined || String(raw).trim() === '') continue;
+            const norm = normalizeUnit(raw, 'und');
+            if (String(raw).trim() !== norm) {
+              updates.push(`\`${col}\` = ?`);
+              replacements.push(norm);
+            }
+          }
+          if (updates.length > 0) {
+            replacements.push(row[spec.pk]);
+            await sequelize.query(
+              `UPDATE \`${spec.table}\` SET ${updates.join(', ')} WHERE \`${spec.pk}\` = ?`,
+              { replacements }
+            );
+          }
+        }
+      } catch (tErr) {
+        console.warn(`[DB Migration] Omitiendo normalización de unidades en ${spec.table}:`, tErr.message);
+      }
+    }
+
+    // 2. Resolver categoría "Bebidas Embotelladas" para productos de reventa líquidos
+    let [bebidasCats] = await sequelize.query(
+      "SELECT `idCategoriaInsumo`, `nombre` FROM `categoriainsumo` WHERE LOWER(`nombre`) LIKE '%bebida%' ORDER BY `estado` DESC, `idCategoriaInsumo` ASC LIMIT 1"
+    );
+    let bebidasCatId = bebidasCats?.[0]?.idCategoriaInsumo ? Number(bebidasCats[0].idCategoriaInsumo) : null;
+    if (!bebidasCatId) {
+      const [inserted] = await sequelize.query(
+        "INSERT INTO `categoriainsumo` (`nombre`, `descripcion`, `estado`) VALUES ('Bebidas Embotelladas', 'Bebidas comerciales listas para venta directa sin preparación en cocina', 1)"
+      );
+      bebidasCatId = Number(inserted || 0) || null;
+    }
+
+    // 3. Clasificar bebidas embotelladas en `insumo` como esProducto = 1 y corregir categoría mal asignada (ej. #48 en Salsas)
+    const [allInsumos] = await sequelize.query(
+      'SELECT `idInsumo`, `nombre`, `idCategoriaInsumo`, `esProducto`, `precioUnitario`, `precioVenta`, `estado`, `eliminado` FROM `insumo` WHERE `eliminado` = 0'
+    );
+    const [allProducts] = await sequelize.query(
+      'SELECT `idProducto`, `nombre`, `categoria`, `precio`, `configuracionCombo`, `tipoProducto`, `idInsumoInventario`, `eliminado` FROM `producto` WHERE `eliminado` = 0 AND `idProducto` <> 0'
+    );
+
+    const productPriceByInsumoId = new Map();
+    for (const prod of allProducts || []) {
+      const isDrinkProd = isDrinkInsumoOrProduct(prod.nombre, prod.categoria);
+      if (!isDrinkProd) continue;
+      const matchedInsId = resolveDrinkInsumoWithSize('', prod.nombre, prod.idProducto, allInsumos || []);
+      if (matchedInsId && Number(prod.precio || 0) > 0 && !productPriceByInsumoId.has(Number(matchedInsId))) {
+        productPriceByInsumoId.set(Number(matchedInsId), Number(prod.precio));
+      }
+    }
+
+    for (const ins of allInsumos || []) {
+      const isDrinkIns =
+        isCommercialBottledDrinkName(ins.nombre) ||
+        (bebidasCatId && Number(ins.idCategoriaInsumo) === bebidasCatId);
+      if (!isDrinkIns) continue;
+
+      const nextCatId = bebidasCatId || ins.idCategoriaInsumo;
+      const currentPV = Number(ins.precioVenta || 0);
+      const suggestedPV =
+        currentPV > 0
+          ? currentPV
+          : (productPriceByInsumoId.get(Number(ins.idInsumo)) ||
+            (Number(ins.precioUnitario || 0) > 0 ? Math.round((Number(ins.precioUnitario) * 1.6) / 100) * 100 : 4000));
+
+      const needsCatFix = nextCatId && Number(ins.idCategoriaInsumo) !== Number(nextCatId);
+      const needsFlagFix = Number(ins.esProducto || 0) !== 1;
+      const needsPriceFix = currentPV <= 0 && suggestedPV > 0;
+
+      if (needsCatFix || needsFlagFix || needsPriceFix) {
+        await sequelize.query(
+          'UPDATE `insumo` SET `idCategoriaInsumo` = ?, `esProducto` = 1, `precioVenta` = ? WHERE `idInsumo` = ?',
+          { replacements: [nextCatId, suggestedPV, ins.idInsumo] }
+        );
+      }
+    }
+
+    // 4. Clasificar `producto.tipoProducto` y vincular `producto.idInsumoInventario`
+    for (const prod of allProducts || []) {
+      let parsedCombo = null;
+      if (prod.configuracionCombo) {
+        try {
+          parsedCombo = typeof prod.configuracionCombo === 'string'
+            ? JSON.parse(prod.configuracionCombo)
+            : prod.configuracionCombo;
+        } catch (_) {
+          parsedCombo = null;
+        }
+      }
+      const isCombo = Boolean(
+        parsedCombo?.esCombo ||
+        /combo/i.test(String(prod.categoria || '')) ||
+        /combo/i.test(String(prod.nombre || ''))
+      );
+      const isDrinkProd = !isCombo && isDrinkInsumoOrProduct(prod.nombre, prod.categoria);
+      let resolvedTipo = String(prod.tipoProducto || '').toUpperCase().trim();
+      let resolvedInsumoId = prod.idInsumoInventario ? Number(prod.idInsumoInventario) : null;
+
+      if (isCombo) {
+        resolvedTipo = 'COMBO';
+      } else if (isDrinkProd || resolvedTipo === 'REVENTA') {
+        resolvedTipo = 'REVENTA';
+        if (!resolvedInsumoId) {
+          resolvedInsumoId = resolveDrinkInsumoWithSize('', prod.nombre, prod.idProducto, allInsumos || []) || null;
+        }
+      } else {
+        resolvedTipo = 'ELABORADO';
+      }
+
+      if (
+        String(prod.tipoProducto || '').toUpperCase().trim() !== resolvedTipo ||
+        (resolvedInsumoId && Number(prod.idInsumoInventario || 0) !== Number(resolvedInsumoId))
+      ) {
+        await sequelize.query(
+          'UPDATE `producto` SET `tipoProducto` = ?, `idInsumoInventario` = ? WHERE `idProducto` = ?',
+          { replacements: [resolvedTipo, resolvedInsumoId, prod.idProducto] }
+        );
+      }
+    }
+
+    console.log('[DB Migration] ✅ Unidades normalizadas y clasificación Insumo de Cocina vs Producto de Reventa aplicada.');
+  } catch (err) {
+    console.warn('[DB Migration] ⚠️ Error en saneamiento de unidades/clasificación Reventa:', err.message);
+  }
+}
+
 module.exports = {
   resetAutoIncrement,
   resequenceTableIds,
@@ -1817,5 +2015,8 @@ module.exports = {
   cleanupAutoSeededAguaSizeVariant,
   ensureFichaTecnicaPreparadoFKFix,
   ensureFichaTecnicaPreparadoFKFixOnce,
-  ensureUsuarioRolSchema
+  ensureUsuarioRolSchema,
+  ensureProductInventoryDomainSchema,
+  ensureProductInventoryDomainSchemaOnce,
+  sanitizeUnitsAndResaleClassification
 };

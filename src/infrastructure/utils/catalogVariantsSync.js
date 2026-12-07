@@ -1249,13 +1249,17 @@ async function ensureCatalogVariantsAndDrinkFichas() {
       const { changed: insChanged, resolvedInsumoIdMap } = await ensureNewCatalogInsumosAndPreparados(t);
       if (insChanged) changed = true;
 
-      // 0. Asegurar insumos independientes para presentaciones 1.5L y 2.5L (stock aparte de 400ml)
+      // 0. Asegurar SKU de inventario de reventa independientes para presentaciones 1.5L y 2.5L (stock aparte de 400ml)
       const existingAllInsumos = await Insumo.findAll({ transaction: t });
       const existingInsByLower = new Map(
         existingAllInsumos.map((i) => [String(i.nombre || '').trim().toLowerCase(), i])
       );
       const refDrinkIns = existingAllInsumos.find((i) => Number(i.idInsumo) === 29) || null;
-      const drinkCatId = refDrinkIns?.idCategoriaInsumo || 4;
+      const [bebidasCatRows] = await sequelize.query(
+        "SELECT `idCategoriaInsumo` FROM `categoriainsumo` WHERE LOWER(`nombre`) LIKE '%bebida%' ORDER BY `estado` DESC, `idCategoriaInsumo` ASC LIMIT 1",
+        { transaction: t }
+      ).catch(() => [[]]);
+      const drinkCatId = bebidasCatRows?.[0]?.idCategoriaInsumo || refDrinkIns?.idCategoriaInsumo || 5;
       const resolvedLargeDrinkInsumoByKey = new Map();
 
       for (const dSpec of DRINK_LARGE_SIZE_INSUMOS) {
@@ -1271,6 +1275,8 @@ async function ensureCatalogVariantsAndDrinkFichas() {
               stockMinimo: 6,
               stockMaximo: 80,
               estado: 1,
+              esProducto: 1,
+              precioVenta: dSpec.key.endsWith('25l') ? 13500 : 9500,
               esAdicion: 0,
               precioAdicion: 0,
               porcionMinimaCantidad: 1,
@@ -1279,11 +1285,21 @@ async function ensureCatalogVariantsAndDrinkFichas() {
               precioUnitario: dSpec.precioUnitario,
               costoPreparacion: 0,
               idProveedor: refDrinkIns?.idProveedor || 1,
-              descripcion: `${dSpec.nombre} con inventario independiente de la presentación 400ml`
+              descripcion: `${dSpec.nombre} (producto de reventa con inventario independiente de la presentación 400ml)`
             },
             { transaction: t }
           );
           existingInsByLower.set(lowerName, insRow);
+          changed = true;
+        } else if (Number(insRow.esProducto || 0) !== 1 || Number(insRow.idCategoriaInsumo) !== Number(drinkCatId)) {
+          await insRow.update(
+            {
+              esProducto: 1,
+              idCategoriaInsumo: drinkCatId,
+              precioVenta: Number(insRow.precioVenta || 0) > 0 ? insRow.precioVenta : (dSpec.key.endsWith('25l') ? 13500 : 9500)
+            },
+            { transaction: t }
+          );
           changed = true;
         }
         resolvedLargeDrinkInsumoByKey.set(dSpec.key, Number(insRow.idInsumo));

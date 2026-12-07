@@ -3,70 +3,42 @@ const { InsumoPreparado, DetalleInsumoPreparadoInsumo, Insumo, LoteInsumo, Ficha
 const { getColombiaDateISO } = require('../../infrastructure/utils/colombiaDateUtils');
 const { computeInsumoStockBreakdown, groupLotesByInsumo } = require('../../infrastructure/utils/stockFefoUtils');
 const { ensureInsumoPaqueteSchemaOnce, ensureFichaTecnicaPreparadoFKFixOnce } = require('../../infrastructure/utils/dbUtils');
+const { normalizeUnit, parsePackageSize, convertUnits } = require('../../infrastructure/utils/unitUtils');
 
 function parsePaqueteSize(tamanioPaquete) {
-  if (!tamanioPaquete) return 1;
-  const str = String(tamanioPaquete).trim();
-  const matchX = str.match(/^\d+\s*[xX×]\s*(\d+(?:[.,]\d+)?)$/);
-  if (matchX) {
-    const val = parseFloat(matchX[1].replace(',', '.'));
-    return val > 0 ? val : 1;
-  }
-  const matchNum = str.match(/(\d+(?:[.,]\d+)?)/);
-  if (matchNum) {
-    const val = parseFloat(matchNum[1].replace(',', '.'));
-    return val > 0 ? val : 1;
-  }
-  return 1;
+  return parsePackageSize(tamanioPaquete);
 }
 
 function convertPrepUnits(amount, fromUnit, toUnit, insumoObj = null) {
-  if (!amount || isNaN(amount)) return 0;
-  if (!fromUnit || !toUnit) return Number(amount);
-  const from = String(fromUnit).toLowerCase().trim();
-  const to = String(toUnit).toLowerCase().trim();
-  if (from === to) return Number(amount);
-
-  const isKg = (u) => u.includes('kg') || u.includes('kilo');
-  const isGr = (u) => u.includes('gr') || u.includes('gram');
-  const isMg = (u) => u.includes('mg') || u.includes('miligram');
-  const isLb = (u) => u === 'lb' || u.includes('libra') || u.includes('(lb)');
-  const isLt = (u) => u.includes('lt') || u.includes('litro');
-  const isMl = (u) => u.includes('ml') || u.includes('mililitro') || u.includes('cc');
-  const isPaq = (u) => u.includes('paq');
-  const isUnd = (u) => u.includes('und') || u === 'ud' || u.includes('unidad') || u.includes('porc');
-
-  if (isPaq(to) && isUnd(from)) {
-    return Number(amount) / parsePaqueteSize(insumoObj?.tamanioPaquete);
-  }
-  if (isUnd(to) && isPaq(from)) {
-    return Number(amount) * parsePaqueteSize(insumoObj?.tamanioPaquete);
-  }
-
-  const weightToGr = (u) => {
-    if (isKg(u)) return 1000;
-    if (isGr(u)) return 1;
-    if (isMg(u)) return 0.001;
-    if (isLb(u)) return 453.592;
-    return null;
-  };
-  const fromW = weightToGr(from);
-  const toW = weightToGr(to);
-  if (fromW && toW) return (Number(amount) * fromW) / toW;
-
-  if (isLt(from) && isMl(to)) return Number(amount) * 1000;
-  if (isMl(from) && isLt(to)) return Number(amount) / 1000;
-
-  return Number(amount);
+  return convertUnits(amount, fromUnit, toUnit, insumoObj);
 }
 
-const ALLOWED_PREP_UNITS = new Set(['und', 'und — unidad', 'unidad', 'porción', 'porcion', 'ml', 'gr']);
+const ALLOWED_PREP_UNITS = new Set(['und', 'porción', 'ml', 'gr']);
 
 function validatePrepUnit(unidadMedida) {
-  if (!unidadMedida) return;
-  const norm = String(unidadMedida).toLowerCase().trim();
-  if (!ALLOWED_PREP_UNITS.has(norm) && !norm.startsWith('und') && !norm.startsWith('porc')) {
+  if (!unidadMedida) return 'und';
+  const norm = normalizeUnit(unidadMedida, '');
+  if (!ALLOWED_PREP_UNITS.has(norm)) {
     const error = new Error('En insumo preparado solo se permiten las unidades: unidad, porción, ml o gr.');
+    error.statusCode = 400;
+    throw error;
+  }
+  return norm;
+}
+
+async function assertNoResaleIngredients(itemsList) {
+  if (!Array.isArray(itemsList) || itemsList.length === 0 || typeof Insumo.findAll !== 'function') return;
+  const ids = [...new Set(itemsList.map((i) => Number(i.idInsumo || i.id)).filter((n) => Number.isFinite(n) && n > 0))];
+  if (ids.length === 0) return;
+  const rows = await Insumo.findAll({
+    where: { idInsumo: ids, esProducto: 1 },
+    attributes: ['idInsumo', 'nombre', 'esProducto'],
+    raw: true
+  }).catch(() => []);
+  const resaleRows = (rows || []).filter((r) => Number(r?.esProducto || 0) === 1 && ids.includes(Number(r.idInsumo)));
+  if (resaleRows.length > 0) {
+    const nombres = resaleRows.map((r) => `"${r.nombre || `#${r.idInsumo}`}"`).join(', ');
+    const error = new Error(`No puedes usar productos de reventa (${nombres}) como ingredientes de un insumo preparado de cocina.`);
     error.statusCode = 400;
     throw error;
   }
@@ -159,13 +131,13 @@ class InsumoPreparadoService {
           idInsumo: d.idInsumo,
           insumoNombre: d.insumo ? d.insumo.nombre : '',
           cantidad: cant,
-          unidadMedida: d.unidadMedida,
+          unidadMedida: normalizeUnit(d.unidadMedida || d.insumo?.unidadMedida, 'und'),
           precioUnitario: pUnit,
           subtotal: sub,
           insumo: d.insumo ? {
             idInsumo: d.insumo.idInsumo,
             nombre: d.insumo.nombre,
-            unidadMedida: d.insumo.unidadMedida,
+            unidadMedida: normalizeUnit(d.insumo.unidadMedida, 'und'),
             tamanioPaquete: d.insumo.tamanioPaquete || null,
             precioUnitario: parseFloat(d.insumo.precioUnitario || 0)
           } : null
@@ -182,18 +154,18 @@ class InsumoPreparadoService {
         id: p.id,
         nombre: p.nombre,
         descripcion: p.descripcion || '',
-        unidadMedida: p.unidadMedida || 'und',
+        unidadMedida: normalizeUnit(p.unidadMedida, 'und'),
         estado: p.estado,
         eliminado: p.eliminado || 0,
         rendimiento: rend,
-        unidadRendimiento: p.unidadRendimiento || 'und',
+        unidadRendimiento: normalizeUnit(p.unidadRendimiento, 'und'),
         precioVenta: parseFloat(p.precioVenta || 0),
         costoTotal: finalCosto,
         esAdicion: p.esAdicion ? 1 : 0,
         precioAdicion: parseFloat(p.precioAdicion || 0),
         imagen: p.imagen || '',
         porcionMinimaCantidad: p.porcionMinimaCantidad !== null && p.porcionMinimaCantidad !== undefined ? parseFloat(p.porcionMinimaCantidad) : null,
-        porcionMinimaUnidad: p.porcionMinimaUnidad || null,
+        porcionMinimaUnidad: p.porcionMinimaUnidad ? normalizeUnit(p.porcionMinimaUnidad) : null,
         stock: p.estado === 0 ? 0 : stockDisponible,
         stockMinimo: 0,
         stockMaximo: 0,
@@ -232,10 +204,10 @@ class InsumoPreparadoService {
         id: p.id,
         nombre: p.nombre,
         descripcion: p.descripcion || '',
-        unidadMedida: p.unidadMedida || 'und',
+        unidadMedida: normalizeUnit(p.unidadMedida, 'und'),
         estado: p.estado,
         rendimiento: parseFloat(p.rendimiento || 1),
-        unidadRendimiento: p.unidadRendimiento || 'und',
+        unidadRendimiento: normalizeUnit(p.unidadRendimiento, 'und'),
         precioVenta: parseFloat(p.precioVenta || 0),
         costoTotal: parseFloat(p.costoTotal || 0),
         fechaCreacion: p.fechaCreacion,
@@ -324,13 +296,13 @@ class InsumoPreparadoService {
         idInsumo: d.idInsumo,
         insumoNombre: d.insumo ? d.insumo.nombre : '',
         cantidad: cant,
-        unidadMedida: d.unidadMedida,
+        unidadMedida: normalizeUnit(d.unidadMedida || d.insumo?.unidadMedida, 'und'),
         precioUnitario: pUnit,
         subtotal: sub,
         insumo: d.insumo ? {
           idInsumo: d.insumo.idInsumo,
           nombre: d.insumo.nombre,
-          unidadMedida: d.insumo.unidadMedida,
+          unidadMedida: normalizeUnit(d.insumo.unidadMedida, 'und'),
           tamanioPaquete: d.insumo.tamanioPaquete || null,
           precioUnitario: parseFloat(d.insumo.precioUnitario || 0)
         } : null
@@ -347,17 +319,17 @@ class InsumoPreparadoService {
       id: p.id,
       nombre: p.nombre,
       descripcion: p.descripcion || '',
-      unidadMedida: p.unidadMedida || 'und',
+      unidadMedida: normalizeUnit(p.unidadMedida, 'und'),
       estado: p.estado,
       rendimiento: rend,
-      unidadRendimiento: p.unidadRendimiento || 'und',
+      unidadRendimiento: normalizeUnit(p.unidadRendimiento, 'und'),
       precioVenta: parseFloat(p.precioVenta || 0),
       costoTotal: finalCosto,
       esAdicion: p.esAdicion ? 1 : 0,
       precioAdicion: parseFloat(p.precioAdicion || 0),
       imagen: p.imagen || '',
       porcionMinimaCantidad: p.porcionMinimaCantidad !== null && p.porcionMinimaCantidad !== undefined ? parseFloat(p.porcionMinimaCantidad) : null,
-      porcionMinimaUnidad: p.porcionMinimaUnidad || null,
+      porcionMinimaUnidad: p.porcionMinimaUnidad ? normalizeUnit(p.porcionMinimaUnidad) : null,
       stock: p.estado === 0 ? 0 : stockDisponible,
       stockMinimo: 0,
       stockMaximo: 0,
@@ -393,7 +365,7 @@ class InsumoPreparadoService {
       throw error;
     }
 
-    validatePrepUnit(unidadMedida);
+    const normalizedPrepUnit = validatePrepUnit(unidadMedida);
 
     // Validar que la ficha técnica sea obligatoria al crear
     if (!fichaTecnica) {
@@ -423,6 +395,7 @@ class InsumoPreparadoService {
     const itemsList = insumos || componentes || [];
     validatePrepIngredients(itemsList);
     validatePrepIngredients(ftIngredientes);
+    await assertNoResaleIngredients([...itemsList, ...ftIngredientes]);
     let costoTotal = 0;
     itemsList.forEach(item => {
       costoTotal += parseFloat(item.cantidad || 0) * parseFloat(item.precioUnitario || 0);
@@ -437,17 +410,17 @@ class InsumoPreparadoService {
     const preparado = await InsumoPreparado.create({
       nombre,
       descripcion: descripcion || '',
-      unidadMedida: unidadMedida || 'und',
+      unidadMedida: normalizedPrepUnit || 'und',
       estado: estadoNum,
       rendimiento: rendimiento || 1,
-      unidadRendimiento: unidadRendimiento || 'und',
+      unidadRendimiento: normalizeUnit(unidadRendimiento, 'und'),
       precioVenta: precioVenta || 0,
       costoTotal,
       esAdicion: esAdicion ? 1 : 0,
       precioAdicion: precioAdicion !== undefined && precioAdicion !== null ? parseFloat(precioAdicion) : 0,
       imagen: imagen || null,
       porcionMinimaCantidad: porcionMinimaCantidad !== undefined && porcionMinimaCantidad !== null && porcionMinimaCantidad !== '' ? parseFloat(porcionMinimaCantidad) : null,
-      porcionMinimaUnidad: porcionMinimaUnidad || null,
+      porcionMinimaUnidad: porcionMinimaUnidad ? normalizeUnit(porcionMinimaUnidad) : null,
       fechaCreacion: new Date()
     });
 
@@ -456,7 +429,7 @@ class InsumoPreparadoService {
         idPreparado: preparado.id,
         idInsumo: item.idInsumo,
         cantidad: item.cantidad,
-        unidadMedida: item.unidadMedida || 'und',
+        unidadMedida: normalizeUnit(item.unidadMedida, 'und'),
         precioUnitario: item.precioUnitario || 0
       });
     }
@@ -496,8 +469,7 @@ class InsumoPreparadoService {
     } = data;
 
     if (unidadMedida !== undefined) {
-      validatePrepUnit(unidadMedida);
-      p.unidadMedida = unidadMedida;
+      p.unidadMedida = validatePrepUnit(unidadMedida);
     }
     if (nombre !== undefined) {
       const nombreTrim = String(nombre).trim();
@@ -514,7 +486,7 @@ class InsumoPreparadoService {
     }
     if (descripcion !== undefined) p.descripcion = descripcion;
     if (rendimiento !== undefined) p.rendimiento = rendimiento;
-    if (unidadRendimiento !== undefined) p.unidadRendimiento = unidadRendimiento;
+    if (unidadRendimiento !== undefined) p.unidadRendimiento = normalizeUnit(unidadRendimiento, 'und');
     if (precioVenta !== undefined) p.precioVenta = precioVenta;
     if (esAdicion !== undefined) p.esAdicion = esAdicion ? 1 : 0;
     if (precioAdicion !== undefined) p.precioAdicion = parseFloat(precioAdicion || 0);
@@ -522,7 +494,7 @@ class InsumoPreparadoService {
     if (porcionMinimaCantidad !== undefined) {
       p.porcionMinimaCantidad = porcionMinimaCantidad !== null && porcionMinimaCantidad !== '' ? parseFloat(porcionMinimaCantidad) : null;
     }
-    if (porcionMinimaUnidad !== undefined) p.porcionMinimaUnidad = porcionMinimaUnidad || null;
+    if (porcionMinimaUnidad !== undefined) p.porcionMinimaUnidad = porcionMinimaUnidad ? normalizeUnit(porcionMinimaUnidad) : null;
     if (estado !== undefined) {
       p.estado = (estado === 'Activo' || estado === 1 || estado === '1') ? 1 : 0;
     }
@@ -530,6 +502,7 @@ class InsumoPreparadoService {
     const itemsList = insumos || componentes;
     if (itemsList && Array.isArray(itemsList)) {
       validatePrepIngredients(itemsList);
+      await assertNoResaleIngredients(itemsList);
       const insumoIds = itemsList
         .map(item => Number(item.idInsumo || item.id))
         .filter(n => Number.isFinite(n) && n > 0);
@@ -559,7 +532,7 @@ class InsumoPreparadoService {
           idPreparado: id,
           idInsumo: insId,
           cantidad: item.cantidad,
-          unidadMedida: item.unidadMedida || 'und',
+          unidadMedida: normalizeUnit(item.unidadMedida || dbIns?.unidadMedida, 'und'),
           precioUnitario: resolvedPrice
         };
       });

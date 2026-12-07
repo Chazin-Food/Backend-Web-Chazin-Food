@@ -6,7 +6,8 @@ const getCompras = async (req, res, next) => {
       page: req.query.page,
       limit: req.query.limit,
       search: req.query.search,
-      estado: req.query.estado
+      estado: req.query.estado,
+      tipoCompra: req.query.tipoCompra
     });
     res.json(compras);
   } catch (error) {

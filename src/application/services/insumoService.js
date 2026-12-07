@@ -13,43 +13,18 @@ const {
   isLoteExpired: isLoteExpiredByDateOrState,
   computeInsumoStockBreakdown
 } = require('../../infrastructure/utils/stockFefoUtils');
+const {
+  normalizeUnit,
+  convertUnits,
+  resolveInventoryItemType
+} = require('../../infrastructure/utils/unitUtils');
 
 function normalizeStockUnit(raw) {
-  if (!raw) return 'und';
-  const s = String(raw).toLowerCase().trim();
-  if (s === 'kg' || s.startsWith('kilo') || s.includes('(kg)')) return 'kg';
-  if (s === 'gr' || s === 'g' || s.startsWith('gram') || s.includes('(gr)')) return 'gr';
-  if (s === 'mg' || s.startsWith('miligram')) return 'mg';
-  if (s === 'lb' || s.startsWith('libra') || s.includes('(lb)')) return 'lb';
-  if (s === 'lt' || s === 'l' || s.startsWith('litr') || s.includes('(lt)')) return 'lt';
-  if (s === 'ml' || s.startsWith('mililit') || s === 'cc' || s.includes('(ml)')) return 'ml';
-  if (s === 'paq' || s.startsWith('paquet')) return 'paq';
-  if (s === 'porcion' || s === 'porción' || s.startsWith('porci')) return 'porción';
-  return 'und';
+  return normalizeUnit(raw, 'und');
 }
 
-function convertStockUnits(amount, fromUnit, toUnit) {
-  const num = parseFloat(amount || 0);
-  if (isNaN(num) || num === 0) return 0;
-  const from = normalizeStockUnit(fromUnit);
-  const to = normalizeStockUnit(toUnit);
-  if (from === to) return num;
-
-  // Convertir peso a gramos como base intermedia
-  const weightToGr = { kg: 1000, gr: 1, mg: 0.001, lb: 453.592 };
-  if (weightToGr[from] && weightToGr[to]) {
-    const inGr = num * weightToGr[from];
-    return Math.round((inGr / weightToGr[to]) * 100) / 100;
-  }
-
-  // Convertir volumen a ml como base intermedia
-  const volToMl = { lt: 1000, ml: 1 };
-  if (volToMl[from] && volToMl[to]) {
-    const inMl = num * volToMl[from];
-    return Math.round((inMl / volToMl[to]) * 100) / 100;
-  }
-
-  return num;
+function convertStockUnits(amount, fromUnit, toUnit, insumoObj = null) {
+  return convertUnits(amount, fromUnit, toUnit, insumoObj, { roundDecimals: 2 });
 }
 
 function getExpirationMeta(fechaVencimiento, todayCol = getColombiaDateISO(), forceExpired = false) {
@@ -130,17 +105,18 @@ function formatInsumo(i, options = {}) {
     estaVencido: insExpMeta.estaVencido,
     venceHoy: insExpMeta.venceHoy,
     proximoAVencer: insExpMeta.proximoAVencer,
-    unidadMedida: i.unidadMedida,
+    unidadMedida: normalizeUnit(i.unidadMedida, 'und'),
     precioUnitario: parseFloat(i.precioUnitario || 0),
     precioVenta: parseFloat(i.precioVenta || 0),
     esProducto: i.esProducto ? 1 : 0,
+    tipoItem: resolveInventoryItemType(i),
     idProveedor: i.idProveedor,
     descripcion: cleanDescripcion,
     estado: i.estado,
     esAdicion: i.esAdicion ? 1 : 0,
     precioAdicion: parseFloat(i.precioAdicion || 0),
     porcionMinimaCantidad: i.porcionMinimaCantidad !== null && i.porcionMinimaCantidad !== undefined ? parseFloat(i.porcionMinimaCantidad) : null,
-    porcionMinimaUnidad: i.porcionMinimaUnidad || null,
+    porcionMinimaUnidad: i.porcionMinimaUnidad ? normalizeUnit(i.porcionMinimaUnidad) : null,
     tamanioPaquete: i.tamanioPaquete || null,
     imagen: i.imagen || '',
     incluyeIva: i.incluyeIva ? 1 : 0,
@@ -251,7 +227,7 @@ class InsumoService {
       const { Op } = require('sequelize');
       const { Compra } = require('../../persistence/models');
       const detalleCounts = await DetalleCompraInsumo.findAll({
-        attributes: ['idInsumo', [database.sequelize.fn('COUNT', database.sequelize.col('DetalleCompraInsumo.idDetalleCompra')), 'totalCompras']],
+        attributes: ['idInsumo', [database.sequelize.fn('COUNT', database.sequelize.col('detallecomprainsumo.idDetalleCompra')), 'totalCompras']],
         include: [{
           model: Compra,
           as: 'compra',
@@ -279,7 +255,6 @@ class InsumoService {
         attributes: ['idInsumo'],
         include: [{
           model: InsumoPreparado,
-          as: 'preparado',
           attributes: [],
           where: { eliminado: 0 }
         }],
@@ -321,6 +296,21 @@ class InsumoService {
       const epNorm = String(filterObj.esProducto).toLowerCase().trim();
       if (epNorm === '1' || epNorm === 'true' || epNorm === 'si' || epNorm === 'sí') where.esProducto = 1;
       else if (epNorm === '0' || epNorm === 'false' || epNorm === 'no') where.esProducto = 0;
+    }
+
+    if (filterObj.tipoItem !== undefined && filterObj.tipoItem !== '' && String(filterObj.tipoItem).toUpperCase().trim() !== 'TODOS') {
+      const tipoNorm = String(filterObj.tipoItem).toUpperCase().trim();
+      if (tipoNorm === 'INSUMO_COCINA' || tipoNorm === 'INSUMO' || tipoNorm === 'COCINA') {
+        where.esProducto = 0;
+      } else if (tipoNorm === 'PRODUCTO_REVENTA' || tipoNorm === 'REVENTA' || tipoNorm === 'PRODUCTO') {
+        where.esProducto = 1;
+      }
+    }
+
+    if (filterObj.esAdicion !== undefined && filterObj.esAdicion !== '' && filterObj.esAdicion !== 'Todos') {
+      const adNorm = String(filterObj.esAdicion).toLowerCase().trim();
+      if (adNorm === '1' || adNorm === 'true' || adNorm === 'si' || adNorm === 'sí') where.esAdicion = 1;
+      else if (adNorm === '0' || adNorm === 'false' || adNorm === 'no') where.esAdicion = 0;
     }
 
     if (filterObj.search && String(filterObj.search).trim()) {
@@ -415,7 +405,6 @@ class InsumoService {
         where: { idInsumo: id },
         include: [{
           model: InsumoPreparado,
-          as: 'preparado',
           where: { eliminado: 0 }
         }]
       }).catch(() => 0)
@@ -557,7 +546,7 @@ class InsumoService {
         stockMaximo: controlarStockFlag ? maxVal : 0,
         fechaExpedicion: (fechaExpedicion && String(fechaExpedicion).trim() !== '') ? fechaExpedicion : null,
         fechaVencimiento: (fechaVencimiento && String(fechaVencimiento).trim() !== '') ? fechaVencimiento : null,
-        unidadMedida: unidadMedida || 'und',
+        unidadMedida: normalizeUnit(unidadMedida, 'und'),
         tamanioPaquete: insumoData.tamanioPaquete ? String(insumoData.tamanioPaquete).trim() : null,
         precioUnitario: precioUnitario !== undefined && precioUnitario !== null ? parseFloat(precioUnitario) : 0,
         precioVenta: precioVentaVal,
@@ -567,7 +556,7 @@ class InsumoService {
         esAdicion: insumoData.esAdicion ? 1 : 0,
         precioAdicion: insumoData.precioAdicion !== undefined && insumoData.precioAdicion !== null ? parseFloat(insumoData.precioAdicion) : 0,
         porcionMinimaCantidad: insumoData.porcionMinimaCantidad !== undefined && insumoData.porcionMinimaCantidad !== null && insumoData.porcionMinimaCantidad !== '' ? parseFloat(insumoData.porcionMinimaCantidad) : null,
-        porcionMinimaUnidad: insumoData.porcionMinimaUnidad ? String(insumoData.porcionMinimaUnidad).trim() : null,
+        porcionMinimaUnidad: insumoData.porcionMinimaUnidad ? normalizeUnit(insumoData.porcionMinimaUnidad) : null,
         imagen: insumoData.imagen || null,
         incluyeIva: insumoData.incluyeIva ? 1 : 0,
         porcentajeIva: insumoData.incluyeIva
@@ -622,7 +611,6 @@ class InsumoService {
         where: { idInsumo },
         include: [{
           model: InsumoPreparado,
-          as: 'preparado',
           where: { eliminado: 0 }
         }],
         transaction
@@ -649,7 +637,11 @@ class InsumoService {
       const currentParsed = parseNoStockFlag(insumo.descripcion);
 
       // Unidad de medida: bloqueada si está en preparado, tiene lotes activos o tiene stock activo
-      if (unidadMedida !== undefined && String(unidadMedida).trim() !== '' && String(unidadMedida).trim() !== String(insumo.unidadMedida || '').trim()) {
+      const nextUnidadNormalized = unidadMedida !== undefined && String(unidadMedida).trim() !== ''
+        ? normalizeUnit(unidadMedida, 'und')
+        : null;
+      const currentUnidadNormalized = normalizeUnit(insumo.unidadMedida, 'und');
+      if (nextUnidadNormalized && nextUnidadNormalized !== currentUnidadNormalized) {
         if (estaEnPreparado && !options.allowFullUpdate) {
           const error = new Error('No se puede cambiar la unidad de medida porque este insumo está asociado a un insumo preparado.');
           error.statusCode = 400;
@@ -674,9 +666,12 @@ class InsumoService {
           error.statusCode = 400;
           throw error;
         }
-        const stockConvertido = convertStockUnits(insumo.stock, insumo.unidadMedida, unidadMedida);
+        const stockConvertido = convertStockUnits(insumo.stock, insumo.unidadMedida, nextUnidadNormalized, insumo);
         insumo.stock = stockConvertido;
-        insumo.unidadMedida = String(unidadMedida).trim();
+        insumo.unidadMedida = nextUnidadNormalized;
+      } else if (nextUnidadNormalized && String(insumo.unidadMedida || '').trim() !== nextUnidadNormalized) {
+        // Normalizar alias equivalente (ej. "Unidad" -> "und", "Kg" -> "kg") sin cambiar magnitud
+        insumo.unidadMedida = nextUnidadNormalized;
       }
 
       if (insumoData.tamanioPaquete !== undefined) {
@@ -808,7 +803,7 @@ class InsumoService {
           : null;
       }
       if (insumoData.porcionMinimaUnidad !== undefined) {
-        insumo.porcionMinimaUnidad = insumoData.porcionMinimaUnidad ? String(insumoData.porcionMinimaUnidad).trim() : null;
+        insumo.porcionMinimaUnidad = insumoData.porcionMinimaUnidad ? normalizeUnit(insumoData.porcionMinimaUnidad) : null;
       }
       if (insumoData.imagen !== undefined) {
         insumo.imagen = insumoData.imagen || null;
@@ -834,7 +829,7 @@ class InsumoService {
         if (stock !== undefined) insumo.stock = parseFloat(stock);
         if (fechaExpedicion !== undefined) insumo.fechaExpedicion = (fechaExpedicion && String(fechaExpedicion).trim() !== '') ? fechaExpedicion : null;
         if (fechaVencimiento !== undefined) insumo.fechaVencimiento = (fechaVencimiento && String(fechaVencimiento).trim() !== '') ? fechaVencimiento : null;
-        if (unidadMedida !== undefined) insumo.unidadMedida = unidadMedida;
+        if (unidadMedida !== undefined) insumo.unidadMedida = normalizeUnit(unidadMedida, 'und');
         if (precioUnitario !== undefined) insumo.precioUnitario = parseFloat(precioUnitario);
         if (idProveedor !== undefined) insumo.idProveedor = idProveedor ? parseInt(idProveedor) : null;
         if (insumoData.esAdicion !== undefined) insumo.esAdicion = insumoData.esAdicion ? 1 : 0;

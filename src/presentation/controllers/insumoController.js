@@ -7,7 +7,10 @@ const getInsumos = async (req, res, next) => {
       limit: req.query.limit,
       search: req.query.search,
       estado: req.query.estado,
-      categoria: req.query.categoria
+      categoria: req.query.categoria,
+      esProducto: req.query.esProducto,
+      tipoItem: req.query.tipoItem,
+      esAdicion: req.query.esAdicion
     });
     res.json(insumos);
   } catch (error) {

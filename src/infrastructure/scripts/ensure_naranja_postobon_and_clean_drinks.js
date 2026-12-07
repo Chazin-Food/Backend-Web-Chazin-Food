@@ -26,8 +26,8 @@ async function run() {
     let insumoNaranjaId = 48;
     if (ins48.length === 0) {
       await conn.query(`
-        INSERT INTO insumo (idInsumo, idCategoriaInsumo, nombre, descripcion, stock, stockMinimo, unidadMedida, precioUnitario, estado)
-        VALUES (48, 4, 'Gaseosa Naranja Postobón 400ml', 'Gaseosa Naranja Postobón 400ml para venta directa', 60.00, 10.00, 'und', 2500.00, 1)
+        INSERT INTO insumo (idInsumo, idCategoriaInsumo, nombre, descripcion, stock, stockMinimo, unidadMedida, precioUnitario, precioVenta, esProducto, estado)
+        VALUES (48, 5, 'Gaseosa Naranja Postobón 400ml', 'Gaseosa Naranja Postobón 400ml para venta directa', 60.00, 10.00, 'und', 2500.00, 4500.00, 1, 1)
       `);
       console.log('[MIGRATION] Inserted Insumo 48 (Gaseosa Naranja Postobón 400ml).');
     } else {

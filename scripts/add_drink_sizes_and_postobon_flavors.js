@@ -18,8 +18,8 @@ async function addDrinkSizesAndPostobonFlavors() {
       );
       if (exists.length === 0) {
         await sequelize.query(
-          `INSERT INTO insumo (idInsumo, idCategoriaInsumo, nombre, descripcion, stock, stockMinimo, unidadMedida, precioUnitario, estado)
-           VALUES (?, 4, ?, ?, ?, 10, 'und', ?, 1)`,
+          `INSERT INTO insumo (idInsumo, idCategoriaInsumo, nombre, descripcion, stock, stockMinimo, unidadMedida, precioUnitario, precioVenta, esProducto, estado)
+           VALUES (?, 5, ?, ?, ?, 10, 'und', ?, 4000, 1, 1)`,
           {
             replacements: [ins.idInsumo, ins.nombre, `${ins.nombre} para venta directa`, ins.stock, ins.precioUnitario],
             transaction: t

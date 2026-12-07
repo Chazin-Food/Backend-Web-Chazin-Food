@@ -26,6 +26,10 @@ const {
 } = require('../../infrastructure/utils/stockFefoUtils');
 const { invalidateNamespaces } = require('../../infrastructure/utils/apiCache');
 const {
+  parsePackageSize: parsePaqueteSize,
+  convertUnits
+} = require('../../infrastructure/utils/unitUtils');
+const {
   normalizeInsumoText,
   doesTermMatchInsumo,
   extractRemovedIngredientSignals,
@@ -127,75 +131,6 @@ function buildExcludeUnpaidWompiClauses(Op) {
       ]
     }
   ];
-}
-
-function parsePaqueteSize(tamanioPaquete) {
-  if (!tamanioPaquete) return 1;
-  const str = String(tamanioPaquete).trim();
-  const matchX = str.match(/^\d+\s*[xX×]\s*(\d+(?:[.,]\d+)?)$/);
-  if (matchX) {
-    const val = parseFloat(matchX[1].replace(',', '.'));
-    return val > 0 ? val : 1;
-  }
-  const matchNum = str.match(/(\d+(?:[.,]\d+)?)/);
-  if (matchNum) {
-    const val = parseFloat(matchNum[1].replace(',', '.'));
-    return val > 0 ? val : 1;
-  }
-  return 1;
-}
-
-function convertUnits(amount, fromUnit, toUnit, insumoObj = null) {
-  if (!amount || isNaN(amount)) return 0;
-  if (!fromUnit || !toUnit) return Number(amount);
-
-  const from = String(fromUnit).toLowerCase().trim();
-  const to = String(toUnit).toLowerCase().trim();
-
-  if (from === to) return Number(amount);
-
-  const isKg = (u) => u === 'kg' || u.includes('kg') || u.includes('kilo');
-  const isMg = (u) => u === 'mg' || u.includes('mg') || u.includes('miligram');
-  const isGr = (u) => u === 'g' || u === 'g.' || u.includes('gr') || u.includes('gram');
-  const isLb = (u) => u === 'lb' || u.includes('libra') || u.includes('(lb)');
-  const isMl = (u) => u === 'ml' || u.includes('ml') || u.includes('mililitro') || u.includes('cc');
-  const isLt = (u) => u === 'l' || u === 'l.' || u.includes('lt') || u.includes('litro');
-  const isPaq = (u) => u.includes('paq');
-  const isUnd = (u) => u.includes('und') || u === 'ud' || u.includes('unidad') || u.includes('porc');
-
-  // Si el insumo en inventario está en Paquete y se consume por unidad/porción, descontar la fracción del paquete
-  if (isPaq(to) && isUnd(from)) {
-    const size = parsePaqueteSize(insumoObj?.tamanioPaquete);
-    return Number(amount) / size;
-  }
-
-  // Peso con base en gramos (evaluar kg y mg antes que gr para evitar falsos positivos en 'kilogramo'/'miligramo')
-  const weightToGr = (u) => {
-    if (isKg(u)) return 1000;
-    if (isMg(u)) return 0.001;
-    if (isGr(u)) return 1;
-    if (isLb(u)) return 453.592;
-    return null;
-  };
-  const fromW = weightToGr(from);
-  const toW = weightToGr(to);
-  if (fromW && toW) {
-    return (Number(amount) * fromW) / toW;
-  }
-
-  // Volumen (evaluar ml antes que lt para evitar falsos positivos en 'mililitro')
-  const volToMl = (u) => {
-    if (isMl(u)) return 1;
-    if (isLt(u)) return 1000;
-    return null;
-  };
-  const fromV = volToMl(from);
-  const toV = volToMl(to);
-  if (fromV && toV) {
-    return (Number(amount) * fromV) / toV;
-  }
-
-  return Number(amount);
 }
 
 function normalizeTextForMatch(str) {
@@ -3570,6 +3505,23 @@ class VentaService {
           return { ficha: fichaBase, targetProductId: finalProdId, resolvedName: varRow?.nombre };
         }
       } catch (e) {}
+    }
+
+    // Vínculo directo explícito para Productos de Reventa (`producto.idInsumoInventario`) sin requerir ficha de cocina
+    if (finalProdId) {
+      try {
+        const prodLinked = await Product.findByPk(finalProdId, {
+          attributes: ['idProducto', 'nombre', 'tipoProducto', 'idInsumoInventario'],
+          ...txOpt
+        }).catch(() => null);
+        if (prodLinked && prodLinked.idInsumoInventario) {
+          return {
+            directInsumoId: Number(prodLinked.idInsumoInventario),
+            targetProductId: finalProdId,
+            resolvedName: prodLinked.nombre
+          };
+        }
+      } catch (_) {}
     }
 
     // Fallback por nombre exacto/prefijo para productos directos sin ficha técnica (paridad con productService.resolveDirectInsumoStock)

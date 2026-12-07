@@ -523,6 +523,15 @@ const Product = sequelize.define('producto', {
   configuracionCombo: {
     type: DataTypes.TEXT
   },
+  tipoProducto: {
+    type: DataTypes.STRING(20),
+    defaultValue: 'ELABORADO'
+  },
+  idInsumoInventario: {
+    type: DataTypes.INTEGER,
+    allowNull: true,
+    defaultValue: null
+  },
   estado: {
     type: DataTypes.TINYINT,
     defaultValue: 1
@@ -969,6 +978,8 @@ Trazabilidad.belongsTo(User, { foreignKey: 'usuarioId', as: 'usuario' });
 
 Product.belongsTo(CategoriaProducto, { foreignKey: 'idCategoriaProducto', as: 'categoriaProducto' });
 CategoriaProducto.hasMany(Product, { foreignKey: 'idCategoriaProducto' });
+Product.belongsTo(Insumo, { foreignKey: 'idInsumoInventario', as: 'insumoInventario' });
+Insumo.hasMany(Product, { foreignKey: 'idInsumoInventario', as: 'productosReventa' });
 
 Venta.belongsTo(Cliente, { foreignKey: 'idCliente', as: 'cliente' });
 Venta.belongsTo(User, { foreignKey: 'idUsuario', as: 'usuario' });

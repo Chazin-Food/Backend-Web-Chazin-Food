@@ -56,8 +56,8 @@ test('InsumoService.update permite cambiar unidadMedida cuando el insumo es nuev
       tamanioPaquete: null
     });
 
-    assert.equal(savedPayload.unidadMedida, 'Unidad');
-    assert.equal(updated.unidadMedida, 'Unidad');
+    assert.equal(savedPayload.unidadMedida, 'und');
+    assert.equal(updated.unidadMedida, 'und');
   } finally {
     database.sequelize.transaction = origTx;
     Insumo.findByPk = origFindByPk;

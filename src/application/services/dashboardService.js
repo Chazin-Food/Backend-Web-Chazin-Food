@@ -5,6 +5,7 @@ const {
   isInsumoNoStockControl
 } = require('../../infrastructure/utils/stockFefoUtils');
 const { sanitizeChazinBrandName } = require('../../infrastructure/utils/brandAndDrinkUtils');
+const { normalizeUnit, resolveInventoryItemType } = require('../../infrastructure/utils/unitUtils');
 const {
   ensureDevolucionSchema,
   ensureZanahoriaInsumoRealOnce,
@@ -267,36 +268,41 @@ class DashboardService {
         estado: 1,
         eliminado: 0
       },
-      attributes: ['idInsumo', 'nombre', 'stock', 'stockMinimo', 'unidadMedida', 'precioUnitario', 'idProveedor', 'descripcion'],
+      attributes: ['idInsumo', 'nombre', 'stock', 'stockMinimo', 'stockMaximo', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'idProveedor', 'descripcion'],
       include: [
         {
           model: LoteInsumo,
           as: 'lotes',
           required: false,
           separate: true,
-          attributes: ['idLote', 'idInsumo', 'cantidadActual', 'cantidadInicial', 'fechaVencimiento', 'estado']
+          attributes: ['idLote', 'idInsumo', 'cantidad', 'cantidadDisponible', 'fechaVencimiento', 'estado']
         }
       ]
     }).catch(() => []);
 
     const criticos = [];
     for (const ins of activos) {
-      if (isInsumoNoStockControl(ins.descripcion)) continue;
+      if (isInsumoNoStockControl(ins)) continue;
       const breakdown = computeInsumoStockBreakdown(ins, ins.lotes || [], todayISO);
       const stockMin = parseFloat(ins.stockMinimo || 0);
       if (breakdown.stockVigente <= stockMin) {
+        const tipoItem = resolveInventoryItemType(ins);
         criticos.push({
           id: ins.idInsumo,
           idInsumo: ins.idInsumo,
           nombre: ins.nombre,
+          tipoItem,
+          esProducto: tipoItem === 'PRODUCTO_REVENTA' ? 1 : 0,
           stock: breakdown.stockVigente,
           stockVigente: breakdown.stockVigente,
           stockVencido: breakdown.stockVencido,
           stockTotal: parseFloat(ins.stock || 0),
           minimo: stockMin,
           stockMinimo: stockMin,
-          unidadMedida: ins.unidadMedida || 'unidades',
+          stockMaximo: parseFloat(ins.stockMaximo || 0),
+          unidadMedida: normalizeUnit(ins.unidadMedida, 'und'),
           precioUnitario: parseFloat(ins.precioUnitario || 0),
+          precioVenta: parseFloat(ins.precioVenta || 0),
           idProveedor: ins.idProveedor || null
         });
       }
@@ -360,7 +366,10 @@ class DashboardService {
       const clientesReales = rawClientes.filter(isRegisteredNonStaffClient);
       const clientesTotal = clientesReales.length;
       const clientesActivos = clientesReales.filter(isRegisteredClientActive).length;
-      const insumosBajoStock = criticosList.length;
+      const criticosCocina = criticosList.filter((c) => c.tipoItem !== 'PRODUCTO_REVENTA');
+      const criticosReventa = criticosList.filter((c) => c.tipoItem === 'PRODUCTO_REVENTA');
+      const insumosBajoStock = criticosCocina.length;
+      const productosReventaBajoStock = criticosReventa.length;
 
       const ventasValidas = todasVentas.filter(isValidCompletedOrApprovedSale);
       const refundMap = buildRefundMapByVenta(todasDevoluciones);
@@ -561,6 +570,8 @@ class DashboardService {
         clientesVariacion: 0,
         productosTotal,
         insumosBajoStock,
+        productosReventaBajoStock,
+        alertasStockTotal: criticosList.length,
         divisa: "COP"
       };
     } catch (error) {
@@ -581,6 +592,8 @@ class DashboardService {
         clientesVariacion: 0,
         productosTotal: 0,
         insumosBajoStock: 0,
+        productosReventaBajoStock: 0,
+        alertasStockTotal: 0,
         canalesPedidos: {
           totalPedidos: 0,
           puntoFisico: { pedidos: 0, ingresos: 0, porcentaje: 0 },
@@ -1326,7 +1339,7 @@ class DashboardService {
     try {
       await ensureZanahoriaInsumoRealOnce();
       const criticos = await this._getInsumosStockCritico(getColombiaDateISO());
-      return criticos.slice(0, 5);
+      return criticos.slice(0, 8);
     } catch (error) {
       console.error('Error in getAlertasStock:', error);
       return [];

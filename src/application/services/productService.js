@@ -1,10 +1,16 @@
 const { Op } = require('sequelize');
-const { Product, CategoriaProducto, Evento, Variante, VarianteInsumo, ComboProducto, FichaTecnica, DetalleFichaInsumo, Insumo, LoteInsumo, DetalleVentaProducto, Resena } = require('../../persistence/models');
+const { Product, CategoriaProducto, CategoriaInsumo, Proveedor, Evento, Variante, VarianteInsumo, ComboProducto, FichaTecnica, DetalleFichaInsumo, Insumo, LoteInsumo, DetalleVentaProducto, Resena } = require('../../persistence/models');
 const FichaTecnicaService = require('./fichaTecnicaService');
 const EventoService = require('./eventoService');
-const { ensureVarianteEventoSchemaOnce, ensureInsumoVentaProductoSchemaOnce } = require('../../infrastructure/utils/dbUtils');
+const {
+  ensureVarianteEventoSchemaOnce,
+  ensureInsumoVentaProductoSchemaOnce,
+  ensureProductInventoryDomainSchemaOnce
+} = require('../../infrastructure/utils/dbUtils');
 const { getColombiaDateISO } = require('../../infrastructure/utils/colombiaDateUtils');
-const { computeInsumoStockBreakdown, groupLotesByInsumo } = require('../../infrastructure/utils/stockFefoUtils');
+const { NO_STOCK_TAG, computeInsumoStockBreakdown, groupLotesByInsumo } = require('../../infrastructure/utils/stockFefoUtils');
+const { normalizeUnit, convertUnits } = require('../../infrastructure/utils/unitUtils');
+const { invalidateNamespaces } = require('../../infrastructure/utils/apiCache');
 const {
   sanitizeChazinBrandName,
   sanitizeComboConfigNames,
@@ -36,33 +42,16 @@ function resolveVarianteEstadoValue(v, fallback = 1) {
 /**
  * Normaliza unidades de medida entre receta e inventario para calcular porciones disponibles.
  */
-function convertToInsumoUnit(recetaCantidad, recetaUnidad, insumoUnidad) {
-  const rCant = Number(recetaCantidad) || 0;
-  const rUni = String(recetaUnidad || '').toLowerCase().trim();
-  const iUni = String(insumoUnidad || '').toLowerCase().trim();
+function convertToInsumoUnit(recetaCantidad, recetaUnidad, insumoUnidad, insumoObj = null) {
+  return convertUnits(recetaCantidad, recetaUnidad, insumoUnidad, insumoObj);
+}
 
-  if (rUni === iUni || !rUni || !iUni) return rCant;
-
-  // Masa: receta en gramos, insumo en kilogramos o libras
-  if ((rUni === 'g' || rUni === 'gr' || rUni.includes('gram')) && (iUni === 'kg' || iUni.includes('kilo'))) {
-    return rCant / 1000;
+function encodeInsumoStockFlag(rawDescripcion, controlarStock) {
+  const clean = String(rawDescripcion || '').replace(/\[SIN_CONTROL_STOCK\]\s*/g, '').trim();
+  if (controlarStock === false || controlarStock === 0 || controlarStock === 'false') {
+    return clean ? `${NO_STOCK_TAG} ${clean}` : NO_STOCK_TAG;
   }
-  if ((rUni === 'kg' || rUni.includes('kilo')) && (iUni === 'g' || iUni === 'gr' || iUni.includes('gram'))) {
-    return rCant * 1000;
-  }
-  if ((rUni === 'g' || rUni === 'gr') && (iUni === 'lb' || iUni.includes('libra'))) {
-    return rCant / 500;
-  }
-
-  // Volumen: receta en mililitros, insumo en litros
-  if ((rUni === 'ml' || rUni.includes('mili')) && (iUni === 'l' || iUni === 'lt' || iUni.includes('litro'))) {
-    return rCant / 1000;
-  }
-  if ((rUni === 'l' || rUni === 'lt') && (iUni === 'ml' || iUni.includes('mili'))) {
-    return rCant * 1000;
-  }
-
-  return rCant;
+  return clean;
 }
 
 function isDummyOrBaseVariant(vName, pName) {
@@ -252,10 +241,14 @@ class ProductService {
     }
   }
 
-  static async _queryFormattedProducts({ eliminado = 0, order = [['idProducto', 'ASC']], onlyActiveVariants = false } = {}) {
-    await Promise.all([ensureVarianteEventoSchemaOnce(), ensureInsumoVentaProductoSchemaOnce()]);
+  static async _queryFormattedProducts({ eliminado = 0, order = [['idProducto', 'ASC']], onlyActiveVariants = false, tipoProducto = null } = {}) {
+    await Promise.all([
+      ensureVarianteEventoSchemaOnce(),
+      ensureInsumoVentaProductoSchemaOnce(),
+      ensureProductInventoryDomainSchemaOnce()
+    ]);
     const todayCol = getColombiaDateISO();
-    const [products, fichas, allInsumos, allLotes, ventasPorVariante, activeAssocEvents] = await Promise.all([
+    const [products, fichas, allInsumos, allLotes, ventasPorVariante, activeAssocEvents, allProveedores] = await Promise.all([
       Product.findAll({
         where: {
           eliminado,
@@ -274,7 +267,9 @@ class ProductService {
           'precio',
           'categoria',
           'adiciones',
-          'configuracionCombo'
+          'configuracionCombo',
+          'tipoProducto',
+          'idInsumoInventario'
         ],
       include: [
         { model: CategoriaProducto, as: 'categoriaProducto', attributes: ['idCategoriaProducto', 'nombre'] },
@@ -352,14 +347,18 @@ class ProductService {
       order: [['idFichaTecnica', 'ASC']]
       }).catch(() => []),
 
-      // Cargar todos los insumos para bebidas o productos directos sin ficha técnica
+      // Cargar todos los insumos y SKUs de reventa para bebidas o productos directos sin ficha técnica
       Insumo.findAll({
-        attributes: ['idInsumo', 'nombre', 'descripcion', 'stock', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'estado', 'eliminado', 'fechaVencimiento']
+        attributes: [
+          'idInsumo', 'nombre', 'descripcion', 'stock', 'stockMinimo', 'stockMaximo',
+          'unidadMedida', 'tamanioPaquete', 'precioUnitario', 'precioVenta', 'esProducto',
+          'idProveedor', 'idCategoriaInsumo', 'estado', 'eliminado', 'fechaVencimiento'
+        ]
       }).catch(() => []),
 
       // Carga masiva de lotes (1 sola consulta, sin N+1) para calcular disponibilidad estrictamente con stock vigente (FEFO)
       LoteInsumo.findAll({
-        attributes: ['idLote', 'idInsumo', 'cantidad', 'cantidadDisponible', 'fechaVencimiento', 'estado'],
+        attributes: ['idLote', 'idInsumo', 'numeroLote', 'cantidad', 'cantidadDisponible', 'fechaVencimiento', 'estado'],
         where: { estado: { [Op.ne]: 'AGOTADO' } },
         raw: true
       }).catch(() => []),
@@ -391,8 +390,14 @@ class ProductService {
             }
           ]
         }
-      }).catch(() => [])
+      }).catch(() => []),
+
+      Proveedor && typeof Proveedor.findAll === 'function'
+        ? Proveedor.findAll({ attributes: ['idProveedor', 'nombre'], raw: true }).catch(() => [])
+        : Promise.resolve([])
     ]);
+
+    const proveedorMap = new Map((allProveedores || []).map(pr => [Number(pr.idProveedor), pr.nombre]));
 
     const assocEventsByProdId = new Map();
     if (Array.isArray(activeAssocEvents)) {
@@ -434,7 +439,12 @@ class ProductService {
       return breakdown;
     };
 
-    const resolveDirectInsumoStock = (prod) => {
+    const resolveDirectInsumoRecord = (prod) => {
+      if (prod?.idInsumoInventario && insumoByIdMap.has(Number(prod.idInsumoInventario))) {
+        const linked = insumoByIdMap.get(Number(prod.idInsumoInventario));
+        if (linked && Number(linked.eliminado || 0) !== 1) return linked;
+      }
+
       const rawName = String(prod?.nombre || '').toLowerCase();
       const pId = Number(prod?.idProducto || prod?.id || 0);
       let directInsumoId = null;
@@ -458,15 +468,8 @@ class ProductService {
         directInsumoId = 31;
       }
 
-      const evaluateDirectInsumo = (ins) => {
-        const bd = getInsumoBreakdown(ins);
-        if (!bd || bd.isInactive || bd.isExpired) return 0;
-        if (!bd.controlarStock) return 99;
-        return Math.max(0, Math.floor(bd.stockVigente));
-      };
-
       if (directInsumoId && insumoByIdMap.has(directInsumoId)) {
-        return evaluateDirectInsumo(insumoByIdMap.get(directInsumoId));
+        return insumoByIdMap.get(directInsumoId);
       }
 
       const activeInsumosDirect = allInsumos.filter(ins => Number(ins.eliminado || 0) !== 1);
@@ -479,10 +482,16 @@ class ProductService {
           const iName = String(ins.nombre || '').toLowerCase().trim();
           return iName && rawName && (iName === rawName || (rawName.startsWith(iName) && iName.length >= 6));
         });
-      if (matchedByName) {
-        return evaluateDirectInsumo(matchedByName);
-      }
-      return null;
+      return matchedByName || null;
+    };
+
+    const resolveDirectInsumoStock = (prod) => {
+      const targetIns = resolveDirectInsumoRecord(prod);
+      if (!targetIns) return null;
+      const bd = getInsumoBreakdown(targetIns);
+      if (!bd || bd.isInactive || bd.isExpired) return 0;
+      if (!bd.controlarStock) return 99;
+      return Math.max(0, Math.floor(bd.stockVigente));
     };
 
     const computeStockFromDetalles = (detallesList) => {
@@ -512,7 +521,7 @@ class ProductService {
           return 0;
         }
 
-        const cantConvertida = convertToInsumoUnit(cantReq, det.unidadMedida, insumo.unidadMedida);
+        const cantConvertida = convertToInsumoUnit(cantReq, det.unidadMedida, insumo.unidadMedida, insumo);
         if (cantConvertida > 0) {
           const porciones = Math.floor(breakdown.stockVigente / cantConvertida);
           minPortions = Math.min(minPortions, porciones);
@@ -525,6 +534,11 @@ class ProductService {
 
     const computeSingleProductStock = (prod, { excludeDrinkInsumos = false } = {}) => {
       if (!prod || prod.estado === 0) return 0;
+      const isExplicitResale = String(prod.tipoProducto || '').toUpperCase().trim() === 'REVENTA';
+      if (isExplicitResale) {
+        const directStock = resolveDirectInsumoStock(prod);
+        if (directStock !== null) return directStock;
+      }
       const ficha = fichaMap.get(prod.idProducto);
       if (ficha && Array.isArray(ficha.detalles) && ficha.detalles.length > 0) {
         const targetDetalles = excludeDrinkInsumos
@@ -547,7 +561,7 @@ class ProductService {
       return {
         idInsumo: rawIns.idInsumo,
         nombre: rawIns.nombre,
-        unidadMedida: rawIns.unidadMedida || 'und',
+        unidadMedida: normalizeUnit(rawIns.unidadMedida, 'und'),
         stock: rawIns.stock,
         stockVigente: bd ? ((bd.isInactive || bd.isExpired) ? 0 : bd.stockVigente) : Number(rawIns.stock || 0),
         stockVencido: bd ? bd.stockVencido : 0,
@@ -602,10 +616,34 @@ class ProductService {
 
         const isCombo = Boolean(cfgCombo?.esCombo || (p.categoria && String(p.categoria).toLowerCase().includes('combo')));
         const catNombre = p.categoriaProducto ? p.categoriaProducto.nombre : (p.categoria || '');
+        const isSpecialPreparedDrink = /batido|smoothie|malteada|jugo\s+natural|frapp|limonada|shake|artesanal|preparad|coctel|c[oó]ctel|capuchino|caf[eé]/i.test(p.nombre || '');
         const isDrinkProd =
-          Number(p.idCategoriaProducto) === 4 ||
-          /bebida|gaseos|refresco/i.test(catNombre) ||
-          /gaseosa|coca|pepsi|sprite|quatro|cuatro|postob[oó]n|agua\b/i.test(p.nombre || '');
+          !isSpecialPreparedDrink && (
+            Number(p.idCategoriaProducto) === 4 ||
+            /bebida|gaseos|refresco/i.test(catNombre) ||
+            /gaseosa|coca|pepsi|sprite|quatro|cuatro|postob[oó]n|agua\b/i.test(p.nombre || '')
+          );
+        const rawTipoProducto = String(p.tipoProducto || '').toUpperCase().trim();
+        const linkedInvRecord = (!isCombo && (rawTipoProducto === 'REVENTA' || p.idInsumoInventario || isDrinkProd))
+          ? resolveDirectInsumoRecord(p)
+          : null;
+        const resolvedTipoProducto = isCombo
+          ? 'COMBO'
+          : (rawTipoProducto === 'REVENTA' || isDrinkProd || (!fichaMap.has(p.idProducto) && linkedInvRecord && Number(linkedInvRecord.esProducto || 0) === 1))
+            ? 'REVENTA'
+            : 'ELABORADO';
+        const isResaleProd = resolvedTipoProducto === 'REVENTA';
+        const linkedInvBreakdown = isResaleProd && linkedInvRecord ? getInsumoBreakdown(linkedInvRecord) : null;
+        const linkedInvLotes = isResaleProd && linkedInvRecord
+          ? (lotesByInsumoMap.get(Number(linkedInvRecord.idInsumo)) || []).map((l) => ({
+              idLote: l.idLote,
+              numeroLote: l.numeroLote || null,
+              cantidad: parseFloat(l.cantidad || 0),
+              cantidadDisponible: parseFloat(l.cantidadDisponible !== undefined ? l.cantidadDisponible : l.cantidad || 0),
+              fechaVencimiento: l.fechaVencimiento || null,
+              estado: l.estado || 'ACTIVO'
+            }))
+          : [];
         const rawVars = Array.isArray(p.variantes) ? p.variantes : [];
         const baseVarRow = rawVars.find(
           v => !(v?.creadaPorEvento || v?.idEvento) && isDummyOrBaseVariant(v?.nombre, p.nombre)
@@ -812,9 +850,10 @@ class ProductService {
         if (p.estado === 0) stockDisponible = 0;
 
         const hasExpiredInsumoInBase = Boolean(
-          formattedBaseFicha &&
-          Array.isArray(formattedBaseFicha.detalles) &&
-          formattedBaseFicha.detalles.some((d) => Boolean(d?.insumo?.vencido))
+          (isResaleProd && linkedInvBreakdown?.isExpired) ||
+          (formattedBaseFicha &&
+            Array.isArray(formattedBaseFicha.detalles) &&
+            formattedBaseFicha.detalles.some((d) => Boolean(d?.insumo?.vencido)))
         );
         const isProductExpired = Boolean(stockDisponible <= 0 && hasExpiredInsumoInBase);
         const motivoAgotado = p.estado === 0
@@ -862,6 +901,22 @@ class ProductService {
           eliminado: Number(p.eliminado || 0),
           fechaEliminacion: p.fechaEliminacion || null,
           esCombo: isCombo,
+          tipoProducto: resolvedTipoProducto,
+          esReventa: isResaleProd,
+          idInsumoInventario: linkedInvRecord ? Number(linkedInvRecord.idInsumo) : (p.idInsumoInventario ? Number(p.idInsumoInventario) : null),
+          unidadMedida: isResaleProd && linkedInvRecord ? normalizeUnit(linkedInvRecord.unidadMedida, 'und') : 'und',
+          stockMinimo: isResaleProd && linkedInvRecord ? parseFloat(linkedInvRecord.stockMinimo || 0) : 0,
+          stockMaximo: isResaleProd && linkedInvRecord ? parseFloat(linkedInvRecord.stockMaximo ?? 100) : 0,
+          stockVigente: isResaleProd && linkedInvBreakdown ? linkedInvBreakdown.stockVigente : stockDisponible,
+          stockVencido: isResaleProd && linkedInvBreakdown ? linkedInvBreakdown.stockVencido : 0,
+          controlarStock: isResaleProd && linkedInvBreakdown ? Boolean(linkedInvBreakdown.controlarStock) : true,
+          precioCompra: isResaleProd && linkedInvRecord ? parseFloat(linkedInvRecord.precioUnitario || 0) : 0,
+          idProveedor: isResaleProd && linkedInvRecord ? (linkedInvRecord.idProveedor || null) : null,
+          proveedorNombre: isResaleProd && linkedInvRecord && linkedInvRecord.idProveedor ? (proveedorMap.get(Number(linkedInvRecord.idProveedor)) || null) : null,
+          bajoStockMinimo: isResaleProd && linkedInvRecord && linkedInvBreakdown
+            ? Boolean(linkedInvBreakdown.controlarStock && linkedInvBreakdown.stockVigente <= parseFloat(linkedInvRecord.stockMinimo || 0))
+            : false,
+          lotes: linkedInvLotes,
           configuracionCombo: cfgCombo,
           itemsCombo: itemsComboFormatted,
           variantes,
@@ -894,24 +949,142 @@ class ProductService {
             return merged;
           })()
         };
+      })
+      .filter((item) => {
+        if (!tipoProducto || String(tipoProducto).toUpperCase().trim() === 'TODOS') return true;
+        return String(item.tipoProducto || '').toUpperCase() === String(tipoProducto).toUpperCase().trim();
       });
   }
 
-  static async getProducts({ onlyActiveVariants = false } = {}) {
+  /**
+   * Centraliza la creación/actualización del SKU de inventario (`insumo` con `esProducto = 1`)
+   * para productos de tipo REVENTA administrados desde el módulo de Producción,
+   * sin duplicar motores de stock ni exigir que el usuario los cree primero en Insumos.
+   */
+  static async _syncResaleInventoryInsumo(product, data = {}) {
+    if (!product) return null;
+    const isDrinkCat = Number(product.idCategoriaProducto) === 4 || /bebida|gaseos|refresco/i.test(String(product.categoria || ''));
+
+    const controlarStockFlag = data.controlarStock !== undefined
+      ? !(data.controlarStock === false || data.controlarStock === 0 || data.controlarStock === 'false')
+      : true;
+
+    const minVal = controlarStockFlag && data.stockMinimo !== undefined && data.stockMinimo !== null && data.stockMinimo !== ''
+      ? Math.max(0, parseFloat(data.stockMinimo) || 0)
+      : (controlarStockFlag ? 5 : 0);
+    const maxVal = controlarStockFlag && data.stockMaximo !== undefined && data.stockMaximo !== null && data.stockMaximo !== ''
+      ? Math.max(0, parseFloat(data.stockMaximo) || 0)
+      : (controlarStockFlag ? Math.max(100, minVal + 10) : 0);
+
+    if (controlarStockFlag && maxVal <= minVal) {
+      const error = new Error('En productos de reventa, el stock máximo debe ser estrictamente mayor al stock mínimo.');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const precioCompraVal = data.precioCompra !== undefined && data.precioCompra !== null && data.precioCompra !== ''
+      ? Math.max(0, parseFloat(data.precioCompra) || 0)
+      : (data.precioUnitario !== undefined && data.precioUnitario !== null && data.precioUnitario !== ''
+          ? Math.max(0, parseFloat(data.precioUnitario) || 0)
+          : undefined);
+    const unidadNorm = normalizeUnit(data.unidadMedida, 'und');
+    const provId = data.idProveedor !== undefined && data.idProveedor !== null && String(data.idProveedor).trim() !== ''
+      ? Number(data.idProveedor)
+      : undefined;
+
+    // Resolver categoría de inventario adecuada (NUNCA categorías de cocina como Salsas)
+    let targetCatId = null;
+    if (CategoriaInsumo && typeof CategoriaInsumo.findAll === 'function') {
+      const cats = await CategoriaInsumo.findAll().catch(() => []);
+      const drinkCat = cats.find((c) => /bebida/i.test(String(c.nombre || '')));
+      const resaleCat = cats.find((c) => /reventa|venta\s+directa|comercial/i.test(String(c.nombre || '')));
+      if (isDrinkCat && drinkCat) {
+        targetCatId = Number(drinkCat.idCategoriaInsumo || drinkCat.id);
+      } else if (resaleCat) {
+        targetCatId = Number(resaleCat.idCategoriaInsumo || resaleCat.id);
+      } else if (drinkCat) {
+        targetCatId = Number(drinkCat.idCategoriaInsumo || drinkCat.id);
+      }
+    }
+
+    const requestedInsumoId = Number(data.idInsumoInventario || product.idInsumoInventario || 0) || null;
+    let targetInsumo = requestedInsumoId ? await Insumo.findByPk(requestedInsumoId).catch(() => null) : null;
+    if (!targetInsumo) {
+      targetInsumo = await Insumo.findOne({
+        where: { nombre: product.nombre.trim(), eliminado: 0 }
+      }).catch(() => null);
+    }
+
+    const encodedDesc = encodeInsumoStockFlag(
+      data.descripcionInventario !== undefined ? data.descripcionInventario : (product.descripcion || `${product.nombre} (producto de reventa)`),
+      controlarStockFlag
+    );
+
+    if (targetInsumo) {
+      targetInsumo.esProducto = 1;
+      targetInsumo.precioVenta = Math.max(0, Number(product.precio || 0));
+      if (precioCompraVal !== undefined) targetInsumo.precioUnitario = precioCompraVal;
+      if (data.unidadMedida !== undefined && Number(targetInsumo.stock || 0) <= 0) {
+        targetInsumo.unidadMedida = unidadNorm;
+      } else if (targetInsumo.unidadMedida) {
+        targetInsumo.unidadMedida = normalizeUnit(targetInsumo.unidadMedida, 'und');
+      }
+      if (data.stockMinimo !== undefined || data.controlarStock !== undefined) targetInsumo.stockMinimo = minVal;
+      if (data.stockMaximo !== undefined || data.controlarStock !== undefined) targetInsumo.stockMaximo = maxVal;
+      if (provId !== undefined) targetInsumo.idProveedor = Number.isFinite(provId) && provId > 0 ? provId : null;
+      if (targetCatId && isDrinkCat && Number(targetInsumo.idCategoriaInsumo) === 4) {
+        targetInsumo.idCategoriaInsumo = targetCatId;
+      }
+      if (data.controlarStock !== undefined) {
+        targetInsumo.descripcion = encodeInsumoStockFlag(targetInsumo.descripcion || product.descripcion || '', controlarStockFlag);
+      }
+      if (product.estado !== undefined) {
+        targetInsumo.estado = Number(product.estado) === 0 ? 0 : 1;
+      }
+      await targetInsumo.save();
+    } else {
+      targetInsumo = await Insumo.create({
+        nombre: product.nombre.trim(),
+        idCategoriaInsumo: targetCatId,
+        stock: 0,
+        stockMinimo: minVal,
+        stockMaximo: maxVal,
+        unidadMedida: unidadNorm,
+        precioUnitario: precioCompraVal !== undefined ? precioCompraVal : 0,
+        precioVenta: Math.max(0, Number(product.precio || 0)),
+        esProducto: 1,
+        esAdicion: 0,
+        precioAdicion: 0,
+        idProveedor: provId && Number.isFinite(provId) && provId > 0 ? provId : null,
+        descripcion: encodedDesc,
+        estado: Number(product.estado) === 0 ? 0 : 1,
+        eliminado: 0
+      });
+    }
+
+    if (targetInsumo && Number(product.idInsumoInventario || 0) !== Number(targetInsumo.idInsumo)) {
+      product.idInsumoInventario = Number(targetInsumo.idInsumo);
+      await product.save();
+    }
+
+    invalidateNamespaces(['productos', 'insumos', 'dashboard']);
+    return targetInsumo;
+  }
+
+  static async getProducts({ onlyActiveVariants = false, tipoProducto = null } = {}) {
     await ensureVarianteEventoSchemaOnce();
     // Evitar bloqueo de ~20s en el primer GET /api/productos tras cold-start en producción:
     // las migraciones/sync de variantes corren en scripts aparte (`npm run migrate`), no bloqueando lecturas HTTP.
     if (process.env.NODE_ENV !== 'production' && !ProductService._catalogVariantsSyncTriggered) {
       ProductService._catalogVariantsSyncTriggered = true;
       const { ensureCatalogVariantsAndDrinkFichas } = require('../../infrastructure/utils/catalogVariantsSync');
-      const { invalidateNamespaces } = require('../../infrastructure/utils/apiCache');
       ensureCatalogVariantsAndDrinkFichas()
         .then((changed) => {
           if (changed) invalidateNamespaces(['productos', 'fichas']);
         })
         .catch(() => {});
     }
-    return this._queryFormattedProducts({ eliminado: 0, order: [['idProducto', 'ASC']], onlyActiveVariants });
+    return this._queryFormattedProducts({ eliminado: 0, order: [['idProducto', 'ASC']], onlyActiveVariants, tipoProducto });
   }
 
   static async getProductsPapelera() {
@@ -941,8 +1114,12 @@ class ProductService {
   }
 
   static async createProduct(data) {
-    await ensureVarianteEventoSchemaOnce();
-    const { nombre, precio, descripcion, imagen, categoria, adiciones, idCategoriaProducto, estado, configuracionCombo, itemsCombo } = data;
+    await Promise.all([ensureVarianteEventoSchemaOnce(), ensureProductInventoryDomainSchemaOnce()]);
+    const {
+      nombre, precio, descripcion, imagen, categoria, adiciones,
+      idCategoriaProducto, estado, configuracionCombo, itemsCombo,
+      tipoProducto: rawTipoProducto, esReventa, tipoElaboracion, idInsumoInventario
+    } = data;
     if (!nombre || !nombre.trim()) {
       const error = new Error('El nombre del producto es obligatorio');
       error.statusCode = 400;
@@ -987,6 +1164,20 @@ class ProductService {
       comboConfigStr = JSON.stringify({ esCombo: true, itemsCombo });
     }
 
+    const isComboCreate = Boolean(
+      (configuracionCombo && (configuracionCombo.esCombo || (typeof configuracionCombo === 'string' && configuracionCombo.includes('"esCombo":true')))) ||
+      (Array.isArray(itemsCombo) && itemsCombo.length > 0) ||
+      /combo/i.test(resolvedCatNombre)
+    );
+    const isSpecialDrinkCreate = /batido|smoothie|malteada|jugo\s+natural|frapp|limonada|shake|artesanal|preparad|coctel|c[oó]ctel|capuchino|caf[eé]/i.test(nombre.trim());
+    const isDrinkCreate = !isSpecialDrinkCreate && (Number(resolvedCatId) === 4 || /bebida|gaseos|refresco/i.test(resolvedCatNombre));
+    const explicitTipoCreate = String(rawTipoProducto || '').toUpperCase().trim();
+    const resolvedTipoCreate = isComboCreate
+      ? 'COMBO'
+      : (explicitTipoCreate === 'REVENTA' || esReventa === true || tipoElaboracion === 'base' || isDrinkCreate)
+        ? 'REVENTA'
+        : 'ELABORADO';
+
     const product = await Product.create({
       idCategoriaProducto: resolvedCatId,
       nombre: nombre.trim(),
@@ -998,8 +1189,14 @@ class ProductService {
       eliminado: 0,
       fechaEliminacion: null,
       adiciones: adiciones ? (typeof adiciones === 'string' ? adiciones : JSON.stringify(adiciones)) : '[]',
-      configuracionCombo: comboConfigStr
+      configuracionCombo: comboConfigStr,
+      tipoProducto: resolvedTipoCreate,
+      idInsumoInventario: idInsumoInventario ? Number(idInsumoInventario) : null
     });
+
+    if (resolvedTipoCreate === 'REVENTA') {
+      await this._syncResaleInventoryInsumo(product, data);
+    }
 
     // Crear variantes enviadas o variante base por defecto
     const validVariants = Array.isArray(data.variantes)
@@ -1063,7 +1260,7 @@ class ProductService {
   }
 
   static async updateProduct(id, data) {
-    await ensureVarianteEventoSchemaOnce();
+    await Promise.all([ensureVarianteEventoSchemaOnce(), ensureProductInventoryDomainSchemaOnce()]);
     const p = await Product.findByPk(id);
     if (!p) {
       const error = new Error('Producto no encontrado');
@@ -1071,7 +1268,11 @@ class ProductService {
       throw error;
     }
 
-    const { nombre, precio, descripcion, imagen, categoria, adiciones, estado, idCategoriaProducto, configuracionCombo, itemsCombo, variantes } = data;
+    const {
+      nombre, precio, descripcion, imagen, categoria, adiciones, estado,
+      idCategoriaProducto, configuracionCombo, itemsCombo, variantes,
+      tipoProducto: rawTipoProducto, esReventa, tipoElaboracion, idInsumoInventario
+    } = data;
 
     // Requisito 105: Coherencia de Categoría (impedir pasar comida a bebidas o viceversa)
     if (idCategoriaProducto || categoria) {
@@ -1112,8 +1313,36 @@ class ProductService {
     if (configuracionCombo !== undefined) {
       p.configuracionCombo = typeof configuracionCombo === 'string' ? configuracionCombo : JSON.stringify(configuracionCombo);
     }
+    if (rawTipoProducto !== undefined || esReventa !== undefined || tipoElaboracion !== undefined) {
+      const expTipo = String(rawTipoProducto || '').toUpperCase().trim();
+      if (['ELABORADO', 'REVENTA', 'COMBO'].includes(expTipo)) {
+        p.tipoProducto = expTipo;
+      } else if (esReventa === true || tipoElaboracion === 'base') {
+        p.tipoProducto = 'REVENTA';
+      } else if (esReventa === false || tipoElaboracion === 'elaborado') {
+        p.tipoProducto = 'ELABORADO';
+      }
+    }
+    if (idInsumoInventario !== undefined) {
+      p.idInsumoInventario = idInsumoInventario ? Number(idInsumoInventario) : null;
+    }
 
     await p.save();
+
+    const effectiveTipoUpd = String(p.tipoProducto || '').toUpperCase().trim();
+    const hasResaleFields =
+      data.stockMinimo !== undefined ||
+      data.stockMaximo !== undefined ||
+      data.precioCompra !== undefined ||
+      data.controlarStock !== undefined ||
+      data.unidadMedida !== undefined ||
+      data.idProveedor !== undefined ||
+      data.idInsumoInventario !== undefined ||
+      precio !== undefined ||
+      estado !== undefined;
+    if (effectiveTipoUpd === 'REVENTA' && hasResaleFields) {
+      await this._syncResaleInventoryInsumo(p, data);
+    }
 
     // Sincronizar variantes (nombre, precio, imagen, creación y actualización)
     if (Array.isArray(variantes)) {

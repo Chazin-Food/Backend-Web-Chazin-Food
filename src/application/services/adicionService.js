@@ -4,6 +4,7 @@ const { getColombiaDateISO } = require('../../infrastructure/utils/colombiaDateU
 const { computeInsumoStockBreakdown, groupLotesByInsumo } = require('../../infrastructure/utils/stockFefoUtils');
 const { invalidateNamespaces } = require('../../infrastructure/utils/apiCache');
 const { ensureInsumoPaqueteSchemaOnce } = require('../../infrastructure/utils/dbUtils');
+const { normalizeUnit, parsePackageSize, convertUnits } = require('../../infrastructure/utils/unitUtils');
 
 const ADICION_FULL_ATTRIBUTES = [
   'idInsumo',
@@ -78,57 +79,11 @@ async function findAdicionByPkSafe(id) {
 }
 
 function parsePaqueteSize(tamanioPaquete) {
-  if (!tamanioPaquete) return 1;
-  const str = String(tamanioPaquete).trim();
-  const matchX = str.match(/^\d+\s*[xX×]\s*(\d+(?:[.,]\d+)?)$/);
-  if (matchX) {
-    const val = parseFloat(matchX[1].replace(',', '.'));
-    return val > 0 ? val : 1;
-  }
-  const matchNum = str.match(/(\d+(?:[.,]\d+)?)/);
-  if (matchNum) {
-    const val = parseFloat(matchNum[1].replace(',', '.'));
-    return val > 0 ? val : 1;
-  }
-  return 1;
+  return parsePackageSize(tamanioPaquete);
 }
 
 function convertAdicionUnits(amount, fromUnit, toUnit, insumoObj = null) {
-  if (!amount || isNaN(amount)) return 0;
-  if (!fromUnit || !toUnit) return Number(amount);
-
-  const from = String(fromUnit).toLowerCase().trim();
-  const to = String(toUnit).toLowerCase().trim();
-  if (from === to) return Number(amount);
-
-  const isKg = (u) => u.includes('kg') || u.includes('kilo');
-  const isGr = (u) => u.includes('gr') || u.includes('gram');
-  const isMg = (u) => u.includes('mg') || u.includes('miligram');
-  const isLb = (u) => u === 'lb' || u.includes('libra') || u.includes('(lb)');
-  const isLt = (u) => u.includes('lt') || u.includes('litro');
-  const isMl = (u) => u.includes('ml') || u.includes('mililitro') || u.includes('cc');
-  const isPaq = (u) => u.includes('paq');
-  const isUnd = (u) => u.includes('und') || u === 'ud' || u.includes('unidad') || u.includes('porc');
-
-  if (isPaq(to) && isUnd(from)) {
-    return Number(amount) / parsePaqueteSize(insumoObj?.tamanioPaquete);
-  }
-
-  const weightToGr = (u) => {
-    if (isKg(u)) return 1000;
-    if (isGr(u)) return 1;
-    if (isMg(u)) return 0.001;
-    if (isLb(u)) return 453.592;
-    return null;
-  };
-  const fromW = weightToGr(from);
-  const toW = weightToGr(to);
-  if (fromW && toW) return (Number(amount) * fromW) / toW;
-
-  if (isLt(from) && isMl(to)) return Number(amount) * 1000;
-  if (isMl(from) && isLt(to)) return Number(amount) / 1000;
-
-  return Number(amount);
+  return convertUnits(amount, fromUnit, toUnit, insumoObj);
 }
 
 function resolveCulinaryMaxPorPlato(insumo) {
@@ -166,11 +121,11 @@ function formatAdicion(insumo, lotes = [], todayCol = getColombiaDateISO()) {
     ? (breakdown.controlarStock ? breakdown.stockVigente : 999)
     : 0;
 
-  const insumoUnit = insumo.unidadMedida || 'und';
+  const insumoUnit = normalizeUnit(insumo.unidadMedida, 'und');
   const porcionCant = insumo.porcionMinimaCantidad !== null && insumo.porcionMinimaCantidad !== undefined
     ? parseFloat(insumo.porcionMinimaCantidad)
     : null;
-  const porcionUnit = insumo.porcionMinimaUnidad || null;
+  const porcionUnit = insumo.porcionMinimaUnidad ? normalizeUnit(insumo.porcionMinimaUnidad) : null;
 
   let cantPorAdicion = 1;
   if (porcionCant && porcionCant > 0) {
@@ -209,7 +164,7 @@ function formatAdicion(insumo, lotes = [], todayCol = getColombiaDateISO()) {
     vencido: isExpired,
     agotado: isAgotado,
     motivoNoDisponible,
-    unidadMedida: insumo.unidadMedida,
+    unidadMedida: insumoUnit,
     porcionMinimaCantidad: porcionCant,
     porcionMinimaUnidad: porcionUnit,
     tamanioPaquete: insumo.tamanioPaquete || null,
@@ -304,7 +259,7 @@ class AdicionService {
       if (descripcion !== undefined) targetInsumo.descripcion = descripcion;
       if (parsedPorcionCant !== undefined) targetInsumo.porcionMinimaCantidad = parsedPorcionCant;
       if (porcionMinimaUnidad !== undefined && String(porcionMinimaUnidad).trim()) {
-        targetInsumo.porcionMinimaUnidad = String(porcionMinimaUnidad).trim();
+        targetInsumo.porcionMinimaUnidad = normalizeUnit(porcionMinimaUnidad);
       }
       if (estado !== undefined) targetInsumo.estado = (estado === 'Activo' || estado === 1 || estado === '1') ? 1 : 0;
       await targetInsumo.save();
@@ -329,9 +284,9 @@ class AdicionService {
         precioUnitario: 0,
         stock: 0,
         stockMinimo: 5,
-        unidadMedida: porcionMinimaUnidad || 'und',
+        unidadMedida: porcionMinimaUnidad ? normalizeUnit(porcionMinimaUnidad, 'und') : 'und',
         porcionMinimaCantidad: parsedPorcionCant ?? null,
-        porcionMinimaUnidad: porcionMinimaUnidad || null,
+        porcionMinimaUnidad: porcionMinimaUnidad ? normalizeUnit(porcionMinimaUnidad) : null,
         estado: estado === 'Inactivo' || estado === 0 ? 0 : 1
       });
     }
@@ -405,7 +360,7 @@ class AdicionService {
       }
     }
     if (porcionMinimaUnidad !== undefined) {
-      insumo.porcionMinimaUnidad = porcionMinimaUnidad ? String(porcionMinimaUnidad).trim() : null;
+      insumo.porcionMinimaUnidad = porcionMinimaUnidad ? normalizeUnit(porcionMinimaUnidad) : null;
     }
 
     if (imagen !== undefined && insumo.imagen && insumo.imagen !== imagen && insumo.imagen.startsWith('http')) {

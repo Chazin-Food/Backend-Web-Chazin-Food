@@ -36,7 +36,9 @@ const {
   ensureInsumoVentaProductoSchema,
   ensureChazinBrandProductNames,
   cleanupAutoSeededAguaSizeVariant,
-  ensureUsuarioRolSchema
+  ensureUsuarioRolSchema,
+  ensureProductInventoryDomainSchema,
+  sanitizeUnitsAndResaleClassification
 } = require('../src/infrastructure/utils/dbUtils');
 const { ensureCatalogVariantsAndDrinkFichas } = require('../src/infrastructure/utils/catalogVariantsSync');
 
@@ -53,6 +55,7 @@ async function initializeDatabaseSchema() {
     await ensureVarianteEventoSchema();
     await ensureInsumoPaqueteSchema();
     await ensureInsumoVentaProductoSchema();
+    await ensureProductInventoryDomainSchema();
     await ensureUsuarioDocumentoSchema();
     await ensureUsuarioRolSchema();
     await ensureFichaTecnicaTrashSchema();
@@ -77,6 +80,7 @@ async function initializeDatabaseSchema() {
     await ensureCatalogVariantsAndDrinkFichas();
     await ensureChazinBrandProductNames();
     await cleanupAutoSeededAguaSizeVariant();
+    await sanitizeUnitsAndResaleClassification();
     try {
       const [results] = await sequelize.query(
         "SELECT COUNT(*) as cnt FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'venta' AND COLUMN_NAME = 'tipoVenta'"

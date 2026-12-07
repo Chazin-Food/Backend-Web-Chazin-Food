@@ -4,6 +4,33 @@ const TrazabilidadService = require('./trazabilidadService');
 const { parsePaginationParams, buildPaginatedResponse } = require('../../infrastructure/utils/paginationUtils');
 const { getColombiaDateISO, extractDateOnlyISO } = require('../../infrastructure/utils/colombiaDateUtils');
 const { ensureInsumoVentaProductoSchemaOnce } = require('../../infrastructure/utils/dbUtils');
+const { isInsumoNoStockControl } = require('../../infrastructure/utils/stockFefoUtils');
+const { normalizeUnit, resolveInventoryItemType } = require('../../infrastructure/utils/unitUtils');
+const { invalidateNamespaces } = require('../../infrastructure/utils/apiCache');
+
+function hasStockControlEnabled(insumoObj) {
+  if (!insumoObj) return true;
+  if (isInsumoNoStockControl(insumoObj)) return false;
+  if (String(insumoObj.descripcion || '').includes('[NO_STOCK_CONTROL]')) return false;
+  return true;
+}
+
+function resolveCompraTipoSummary(detalles = []) {
+  let totalInsumosCocina = 0;
+  let totalProductosReventa = 0;
+  for (const d of (detalles || [])) {
+    const tipo = resolveInventoryItemType(d?.insumo || d);
+    if (tipo === 'PRODUCTO_REVENTA') totalProductosReventa++;
+    else totalInsumosCocina++;
+  }
+  let tipoCompra = 'INSUMOS';
+  if (totalProductosReventa > 0 && totalInsumosCocina > 0) {
+    tipoCompra = 'MIXTA';
+  } else if (totalProductosReventa > 0) {
+    tipoCompra = 'REVENTA';
+  }
+  return { tipoCompra, totalInsumosCocina, totalProductosReventa };
+}
 
 const ESTADO_RECIBIDA = 'RECIBIDA';
 const ESTADO_PENDIENTE = 'PENDIENTE';
@@ -41,20 +68,22 @@ function esEstadoCancelada(estado) {
 function formatCompraInsumo(insumoObj) {
   if (!insumoObj) return null;
   const raw = insumoObj.get ? insumoObj.get({ plain: true }) : insumoObj;
-  const controlarStock = !String(raw.descripcion || '').includes('[NO_STOCK_CONTROL]');
+  const controlarStock = hasStockControlEnabled(raw);
   const stockActual = parseFloat(raw.stock || 0);
   const stockMinimo = parseFloat(raw.stockMinimo || 0);
   const stockMaximo = raw.stockMaximo !== undefined && raw.stockMaximo !== null ? parseFloat(raw.stockMaximo) : 0;
   const puedeComprar = controlarStock && stockMaximo > 0
     ? Math.max(0, Number((stockMaximo - stockActual).toFixed(2)))
     : null;
+  const tipoItem = resolveInventoryItemType(raw);
   return {
     idInsumo: raw.idInsumo,
     nombre: raw.nombre,
-    unidadMedida: raw.unidadMedida,
+    unidadMedida: normalizeUnit(raw.unidadMedida, 'und'),
     precioUnitario: parseFloat(raw.precioUnitario || 0),
     precioVenta: parseFloat(raw.precioVenta || 0),
-    esProducto: raw.esProducto ? 1 : 0,
+    esProducto: tipoItem === 'PRODUCTO_REVENTA' ? 1 : 0,
+    tipoItem,
     controlarStock,
     stock: stockActual,
     stockMinimo,
@@ -174,10 +203,13 @@ class CompraService {
       subQuery: false
     };
 
+    const rawTipoCompraFilter = String(filterObj.tipoCompra || '').toUpperCase().trim();
+    const hasTipoCompraFilter = ['INSUMOS', 'REVENTA', 'MIXTA'].includes(rawTipoCompraFilter);
+
     let compras;
     let totalCount = null;
     let summary = null;
-    if (isPaginated) {
+    if (isPaginated && !hasTipoCompraFilter) {
       const [paged, allStatusRows] = await Promise.all([
         Compra.findAndCountAll({
           ...queryOptions,
@@ -249,6 +281,34 @@ class CompraService {
         }
       }
 
+      const formattedDetalles = (c.detalles || []).map(d => {
+        let lotesParsed = [];
+        if (d.lotes) {
+          try {
+            lotesParsed = typeof d.lotes === 'string' && (d.lotes.startsWith('[') || d.lotes.startsWith('{'))
+              ? JSON.parse(d.lotes)
+              : d.lotes;
+          } catch (_) { }
+        }
+        const insumoFmt = formatCompraInsumo(d.insumo);
+        return {
+          idDetalleCompra: d.idDetalleCompra,
+          idInsumo: d.idInsumo,
+          cantidad: d.cantidad,
+          precioUnitario: d.precioUnitario,
+          subtotal: d.subtotal,
+          iva: parseFloat(d.iva || 0),
+          porcentajeIva: parseFloat(d.porcentajeIva || 0),
+          incluyeIva: d.incluyeIva ? 1 : 0,
+          numeroLote: d.numeroLote || null,
+          fechaVencimiento: d.fechaVencimiento || null,
+          lotes: Array.isArray(lotesParsed) ? lotesParsed : [],
+          tipoItem: insumoFmt?.tipoItem || 'INSUMO_COCINA',
+          insumo: insumoFmt
+        };
+      });
+      const tipoSummary = resolveCompraTipoSummary(formattedDetalles);
+
       return {
         id: c.idCompra,
         idCompra: c.idCompra,
@@ -262,6 +322,11 @@ class CompraService {
         fechaCompra: c.fechaCompra,
         total: c.total,
         estado: c.estado,
+        tipoCompra: tipoSummary.tipoCompra,
+        resumenTipos: {
+          totalInsumosCocina: tipoSummary.totalInsumosCocina,
+          totalProductosReventa: tipoSummary.totalProductosReventa
+        },
         motivoCancelacion: c.motivoCancelacion || null,
         detallesCancelacion: detCanc,
         fechaCancelacion: c.fechaCancelacion || null,
@@ -279,39 +344,25 @@ class CompraService {
           fechaVencimiento: l.fechaVencimiento,
           estado: l.estado
         })),
-        detalles: (c.detalles || []).map(d => {
-          let lotesParsed = [];
-          if (d.lotes) {
-            try {
-              lotesParsed = typeof d.lotes === 'string' && (d.lotes.startsWith('[') || d.lotes.startsWith('{'))
-                ? JSON.parse(d.lotes)
-                : d.lotes;
-            } catch (_) { }
-          }
-          return {
-            idDetalleCompra: d.idDetalleCompra,
-            idInsumo: d.idInsumo,
-            cantidad: d.cantidad,
-            precioUnitario: d.precioUnitario,
-            subtotal: d.subtotal,
-            iva: parseFloat(d.iva || 0),
-            porcentajeIva: parseFloat(d.porcentajeIva || 0),
-            incluyeIva: d.incluyeIva ? 1 : 0,
-            numeroLote: d.numeroLote || null,
-            fechaVencimiento: d.fechaVencimiento || null,
-            lotes: Array.isArray(lotesParsed) ? lotesParsed : [],
-            insumo: formatCompraInsumo(d.insumo)
-          };
-        })
+        detalles: formattedDetalles
       };
     });
 
+    const filteredFormatted = hasTipoCompraFilter
+      ? formatted.filter((c) => c.tipoCompra === rawTipoCompraFilter)
+      : formatted;
+
     if (isPaginated) {
-      const resp = buildPaginatedResponse(formatted, totalCount ?? formatted.length, page, limit);
+      if (hasTipoCompraFilter) {
+        const sliced = filteredFormatted.slice(offset, offset + limit);
+        const resp = buildPaginatedResponse(sliced, filteredFormatted.length, page, limit);
+        return resp;
+      }
+      const resp = buildPaginatedResponse(filteredFormatted, totalCount ?? filteredFormatted.length, page, limit);
       if (summary) resp.summary = summary;
       return resp;
     }
-    return formatted;
+    return filteredFormatted;
   }
 
   static async getById(id) {
@@ -344,6 +395,34 @@ class CompraService {
       }
     }
 
+    const formattedDetalles = (c.detalles || []).map(d => {
+      let lotesParsed = [];
+      if (d.lotes) {
+        try {
+          lotesParsed = typeof d.lotes === 'string' && (d.lotes.startsWith('[') || d.lotes.startsWith('{'))
+            ? JSON.parse(d.lotes)
+            : d.lotes;
+        } catch (_) { }
+      }
+      const insumoFmt = formatCompraInsumo(d.insumo);
+      return {
+        idDetalleCompra: d.idDetalleCompra,
+        idInsumo: d.idInsumo,
+        cantidad: d.cantidad,
+        precioUnitario: d.precioUnitario,
+        subtotal: d.subtotal,
+        iva: parseFloat(d.iva || 0),
+        porcentajeIva: parseFloat(d.porcentajeIva || 0),
+        incluyeIva: d.incluyeIva ? 1 : 0,
+        numeroLote: d.numeroLote || null,
+        fechaVencimiento: d.fechaVencimiento || null,
+        lotes: Array.isArray(lotesParsed) ? lotesParsed : [],
+        tipoItem: insumoFmt?.tipoItem || 'INSUMO_COCINA',
+        insumo: insumoFmt
+      };
+    });
+    const tipoSummary = resolveCompraTipoSummary(formattedDetalles);
+
     return {
       id: c.idCompra,
       idCompra: c.idCompra,
@@ -357,6 +436,11 @@ class CompraService {
       fechaCompra: c.fechaCompra,
       total: c.total,
       estado: c.estado,
+      tipoCompra: tipoSummary.tipoCompra,
+      resumenTipos: {
+        totalInsumosCocina: tipoSummary.totalInsumosCocina,
+        totalProductosReventa: tipoSummary.totalProductosReventa
+      },
       motivoCancelacion: c.motivoCancelacion || null,
       detallesCancelacion: detCanc,
       fechaCancelacion: c.fechaCancelacion || null,
@@ -374,30 +458,7 @@ class CompraService {
         fechaVencimiento: l.fechaVencimiento,
         estado: l.estado
       })),
-      detalles: (c.detalles || []).map(d => {
-        let lotesParsed = [];
-        if (d.lotes) {
-          try {
-            lotesParsed = typeof d.lotes === 'string' && (d.lotes.startsWith('[') || d.lotes.startsWith('{'))
-              ? JSON.parse(d.lotes)
-              : d.lotes;
-          } catch (_) { }
-        }
-        return {
-          idDetalleCompra: d.idDetalleCompra,
-          idInsumo: d.idInsumo,
-          cantidad: d.cantidad,
-          precioUnitario: d.precioUnitario,
-          subtotal: d.subtotal,
-          iva: parseFloat(d.iva || 0),
-          porcentajeIva: parseFloat(d.porcentajeIva || 0),
-          incluyeIva: d.incluyeIva ? 1 : 0,
-          numeroLote: d.numeroLote || null,
-          fechaVencimiento: d.fechaVencimiento || null,
-          lotes: Array.isArray(lotesParsed) ? lotesParsed : [],
-          insumo: formatCompraInsumo(d.insumo)
-        };
-      })
+      detalles: formattedDetalles
     };
   }
 
@@ -584,7 +645,7 @@ class CompraService {
         throw error;
       }
       if (esEstadoRecibida(estadoNormalizado)) {
-        const controlarStock = !String(insumo.descripcion || '').includes('[NO_STOCK_CONTROL]');
+        const controlarStock = hasStockControlEnabled(insumo);
         const stockActual = parseFloat(insumo.stock) || 0;
         const stockMax = controlarStock && insumo.stockMaximo !== undefined && insumo.stockMaximo !== null
           ? parseFloat(insumo.stockMaximo)
@@ -592,7 +653,7 @@ class CompraService {
         if (controlarStock && stockMax > 0 && stockActual + cantCompra > stockMax) {
           const disponible = Math.max(0, Math.round((stockMax - stockActual) * 100) / 100);
           const error = new Error(
-            `La compra de "${insumo.nombre}" excede su stock máximo (${stockMax} ${insumo.unidadMedida || 'und'}). Stock actual: ${stockActual}, espacio disponible: ${disponible}. Descarta stock o lotes antes de comprar más.`
+            `La compra de "${insumo.nombre}" excede su stock máximo (${stockMax} ${normalizeUnit(insumo.unidadMedida, 'und')}). Stock actual: ${stockActual}, espacio disponible: ${disponible}. Descarta stock o lotes antes de comprar más.`
           );
           error.statusCode = 400;
           throw error;
@@ -609,7 +670,7 @@ class CompraService {
       iva: finalIva,
       total: finalTotal,
       incluyeIva: finalIva > 0 ? 1 : 0,
-      estado: ESTADO_RECIBIDA
+      estado: estadoNormalizado
     });
 
     if (detallesProcesados.length > 0) {
@@ -696,10 +757,11 @@ class CompraService {
 
     // Reabastecimiento de stock si la compra está confirmada como RECIBIDA
     if (esEstadoRecibida(estadoNormalizado)) {
-      console.log(`[COMPRA CREATE] #${compra.idCompra}: Reabasteciendo stock inmediatamente en módulo de insumos.`);
+      console.log(`[COMPRA CREATE] #${compra.idCompra}: Reabasteciendo stock inmediatamente (insumos / reventa).`);
       await this._ajustarStockPorCompra(compra, +1, { usuarioId: data.usuarioId });
     }
 
+    invalidateNamespaces(['compras', 'insumos', 'productos', 'dashboard', 'adiciones', 'insumos-preparados']);
     return this.getById(compra.idCompra);
   }
 
@@ -779,7 +841,11 @@ class CompraService {
         console.log(`[COMPRA STOCK] ${operacion} insumo #${idIns} compra #${idCompra}: stock=${stockActual} ${signo > 0 ? "+" : "-"}${cantidadAjuste} = ${nuevoStock}`);
 
         await Insumo.update(
-          { stock: nuevoStock, ...(signo > 0 && nuevoStock > 0 ? { estado: 1 } : {}) },
+          {
+            stock: nuevoStock,
+            ...(signo > 0 && nuevoStock > 0 ? { estado: 1 } : {}),
+            ...(signo > 0 && entry.precioUnitario > 0 ? { precioUnitario: entry.precioUnitario } : {})
+          },
           { where: { idInsumo: idIns } }
         );
 
@@ -857,6 +923,7 @@ class CompraService {
       console.error(`[COMPRA UPDATE_ESTADO] #${id}: ERROR al ajustar stock (estado ya guardado):`, stockErr.message);
     }
 
+    invalidateNamespaces(['compras', 'dashboard']);
     return this.getById(id);
   }
 
@@ -908,14 +975,14 @@ class CompraService {
         error.statusCode = 400;
         throw error;
       }
-      const controlarStock = !String(insReemplazo.descripcion || '').includes('[NO_STOCK_CONTROL]');
+      const controlarStock = hasStockControlEnabled(insReemplazo);
       const stockActualReemp = parseFloat(insReemplazo.stock) || 0;
       const salidaMismoInsumo = salidasPorInsumo.get(idReemplazo) || 0;
       const stockBaseReemp = Math.max(0, roundQty(stockActualReemp - salidaMismoInsumo));
       const stockMaxReemp = controlarStock && insReemplazo.stockMaximo !== undefined && insReemplazo.stockMaximo !== null
         ? parseFloat(insReemplazo.stockMaximo)
         : 0;
-      const unidad = insReemplazo.unidadMedida || 'und';
+      const unidad = normalizeUnit(insReemplazo.unidadMedida, 'und');
 
       if (controlarStock && stockMaxReemp > 0 && stockBaseReemp + cantReemplazoTotal > stockMaxReemp + 0.0001) {
         const disponible = Math.max(0, roundQty(stockMaxReemp - stockBaseReemp));
@@ -1336,6 +1403,7 @@ class CompraService {
       await this._emitirTrazabilidadMovimientos(trazabilidadQueue);
     }
 
+    invalidateNamespaces(['compras', 'insumos', 'productos', 'dashboard', 'adiciones', 'insumos-preparados']);
     const updated = await this.getById(id);
     return {
       ...updated,
@@ -1436,6 +1504,7 @@ class CompraService {
       await this._emitirTrazabilidadMovimientos(trazabilidadQueue);
     }
 
+    invalidateNamespaces(['compras', 'insumos', 'productos', 'dashboard', 'adiciones', 'insumos-preparados']);
     const updated = await this.getById(id);
     return {
       ...updated,
@@ -1503,6 +1572,7 @@ class CompraService {
       throw err;
     }
 
+    invalidateNamespaces(['compras', 'dashboard']);
     return this.getById(id);
   }
 

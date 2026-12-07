@@ -5,10 +5,16 @@ const { ensureZanahoriaInsumoRealOnce } = require('../../infrastructure/utils/db
 class CategoryService {
   static async getAllCategories() {
     await ensureZanahoriaInsumoRealOnce();
-    const [categories, conteos] = await Promise.all([
+    const [categories, conteos, conteosCocina] = await Promise.all([
       CategoriaInsumo.findAll(),
       Insumo.findAll({
         where: { eliminado: 0 },
+        attributes: ['idCategoriaInsumo', [fn('COUNT', col('idInsumo')), 'cantidad']],
+        group: ['idCategoriaInsumo'],
+        raw: true
+      }).catch(() => []),
+      Insumo.findAll({
+        where: { eliminado: 0, esProducto: 0 },
         attributes: ['idCategoriaInsumo', [fn('COUNT', col('idInsumo')), 'cantidad']],
         group: ['idCategoriaInsumo'],
         raw: true
@@ -17,15 +23,24 @@ class CategoryService {
     const conteoMap = new Map(
       conteos.map(c => [Number(c.idCategoriaInsumo), Number(c.cantidad || 0)])
     );
-    return categories.map((cat) => ({
-      id: cat.id,
-      idCategoriaInsumo: cat.id,
-      nombre: cat.nombre,
-      descripcion: cat.descripcion || '',
-      icon: cat.icon || null,
-      estado: cat.estado === 1 || cat.estado === 'Activo' ? 'Activo' : 'Inactivo',
-      cantidad: conteoMap.get(Number(cat.id)) || 0
-    }));
+    const conteoCocinaMap = new Map(
+      conteosCocina.map(c => [Number(c.idCategoriaInsumo), Number(c.cantidad || 0)])
+    );
+    return categories.map((cat) => {
+      const total = conteoMap.get(Number(cat.id)) || 0;
+      const cocina = conteoCocinaMap.get(Number(cat.id)) || 0;
+      return {
+        id: cat.id,
+        idCategoriaInsumo: cat.id,
+        nombre: cat.nombre,
+        descripcion: cat.descripcion || '',
+        icon: cat.icon || null,
+        estado: cat.estado === 1 || cat.estado === 'Activo' ? 'Activo' : 'Inactivo',
+        cantidad: total,
+        cantidadInsumosCocina: cocina,
+        cantidadReventa: Math.max(0, total - cocina)
+      };
+    });
   }
 
   static async getCategoryById(id) {

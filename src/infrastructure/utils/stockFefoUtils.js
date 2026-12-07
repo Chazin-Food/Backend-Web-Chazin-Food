@@ -26,7 +26,7 @@ function getLoteDisponible(lote) {
   if (!lote) return 0;
   const raw = lote.cantidadDisponible !== undefined && lote.cantidadDisponible !== null
     ? lote.cantidadDisponible
-    : lote.cantidad;
+    : (lote.cantidad !== undefined && lote.cantidad !== null ? lote.cantidad : lote.cantidadActual);
   return Math.max(0, roundQty(raw));
 }
 

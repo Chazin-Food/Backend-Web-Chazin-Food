@@ -1,6 +1,30 @@
 const { Sequelize, Op } = require('sequelize');
 const { FichaTecnica, DetalleFichaInsumo, DetalleInsumoPreparadoInsumo, Insumo, Product, Variante, InsumoPreparado } = require('../../persistence/models');
-const { resequenceTableIds, ensureInsumoVentaProductoSchemaOnce } = require('../../infrastructure/utils/dbUtils');
+const {
+  resequenceTableIds,
+  ensureInsumoVentaProductoSchemaOnce,
+  ensureProductInventoryDomainSchemaOnce
+} = require('../../infrastructure/utils/dbUtils');
+const { normalizeUnit } = require('../../infrastructure/utils/unitUtils');
+
+async function assertKitchenIngredientsOnly(inputDetalles = [], transaction = undefined) {
+  if (!Array.isArray(inputDetalles) || inputDetalles.length === 0 || typeof Insumo.findAll !== 'function') return;
+  const ids = [...new Set(inputDetalles.map((d) => Number(d.idInsumo || d.id)).filter((n) => Number.isFinite(n) && n > 0))];
+  if (ids.length === 0) return;
+  const rows = await Insumo.findAll({
+    where: { idInsumo: ids, esProducto: 1 },
+    attributes: ['idInsumo', 'nombre', 'esProducto'],
+    raw: true,
+    ...(transaction ? { transaction } : {})
+  }).catch(() => []);
+  const resaleRows = (rows || []).filter((r) => Number(r?.esProducto || 0) === 1 && ids.includes(Number(r.idInsumo)));
+  if (resaleRows.length > 0) {
+    const nombres = resaleRows.map((r) => `"${r.nombre || `#${r.idInsumo}`}"`).join(', ');
+    const error = new Error(`Los productos de reventa (${nombres}) no pueden agregarse como ingredientes de cocina en una ficha técnica.`);
+    error.statusCode = 400;
+    throw error;
+  }
+}
 
 const VERSION_TAG_REGEX = /\n?<!--CHAZIN_FT_VERSIONS:([\s\S]*?)-->/;
 
@@ -176,14 +200,14 @@ class FichaTecnicaService {
         idDetalleFicha: d.idDetalleFicha,
         idInsumo: d.idInsumo,
         cantidad: Number(d.cantidad || 0),
-        unidadMedida: d.unidadMedida || d.insumo?.unidadMedida || 'und',
+        unidadMedida: normalizeUnit(d.unidadMedida || d.insumo?.unidadMedida, 'und'),
         precioUnitario: Number(d.insumo?.precioUnitario || 0),
         precioVenta: Number(d.insumo?.precioVenta || 0),
         esProducto: d.insumo?.esProducto ? 1 : 0,
         insumo: d.insumo ? {
           idInsumo: d.insumo.idInsumo,
           nombre: d.insumo.nombre,
-          unidadMedida: d.insumo.unidadMedida,
+          unidadMedida: normalizeUnit(d.insumo.unidadMedida, 'und'),
           tamanioPaquete: d.insumo.tamanioPaquete || null,
           precioUnitario: Number(d.insumo.precioUnitario || 0),
           precioVenta: Number(d.insumo.precioVenta || 0),
@@ -194,7 +218,7 @@ class FichaTecnicaService {
   }
 
   static async getAll() {
-    await ensureInsumoVentaProductoSchemaOnce();
+    await Promise.all([ensureInsumoVentaProductoSchemaOnce(), ensureProductInventoryDomainSchemaOnce()]);
     const fichas = await FichaTecnica.findAll({
       where: { estado: 1 },
       include: [
@@ -204,7 +228,7 @@ class FichaTecnicaService {
           separate: true,
           include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'estado'] }]
         },
-        { model: Product, as: 'producto', attributes: ['idProducto', 'nombre', 'estado', 'eliminado', 'categoria'] },
+        { model: Product, as: 'producto', attributes: ['idProducto', 'nombre', 'estado', 'eliminado', 'categoria', 'tipoProducto'] },
         { model: Insumo, as: 'insumoInfo', attributes: ['idInsumo', 'nombre', 'estado'] },
         { model: InsumoPreparado, as: 'insumoPreparado', attributes: ['id', 'nombre', 'estado', 'unidadMedida', 'descripcion'] },
         { model: Variante, as: 'variante', attributes: ['idVariante', 'nombre', 'precio'] }
@@ -219,18 +243,20 @@ class FichaTecnicaService {
 
       const prodName = String(f.producto?.nombre || '').toLowerCase();
       const catName = String(f.producto?.categoria || '').toLowerCase();
-      const isCombo = /combo/i.test(catName) || /combo/i.test(prodName);
+      const tipoProd = String(f.producto?.tipoProducto || '').toUpperCase().trim();
+      const isCombo = tipoProd === 'COMBO' || /combo/i.test(catName) || /combo/i.test(prodName);
       const isSpecialDrink = /batido|smoothie|malteada|jugo natural|frapp|limonada|shake|artesanal|preparad|coctel|cóctel|capuchino|café|cafe/i.test(prodName);
+      const isResale = tipoProd === 'REVENTA';
       const isCommonDrink = !isSpecialDrink && /gaseosa|agua\b|pepsi|coca|sprite|quatro|colombiana|postob|hit\b|cerveza/i.test(prodName);
 
-      return insumoActivo && insumoPrepActivo && productoActivo && !isCombo && (!isCommonDrink || f.tipo === 'VARIANTE');
+      return insumoActivo && insumoPrepActivo && productoActivo && !isCombo && ((!isResale && !isCommonDrink) || f.tipo === 'VARIANTE');
     });
 
     return filtered.map((f) => this.formatFicha(f));
   }
 
   static async getById(id) {
-    await ensureInsumoVentaProductoSchemaOnce();
+    await Promise.all([ensureInsumoVentaProductoSchemaOnce(), ensureProductInventoryDomainSchemaOnce()]);
     const f = await FichaTecnica.findOne({
       where: { idFichaTecnica: id, estado: 1 },
       include: [
@@ -251,17 +277,19 @@ class FichaTecnicaService {
   }
 
   static async getByProductoId(idProducto) {
-    await ensureInsumoVentaProductoSchemaOnce();
+    await Promise.all([ensureInsumoVentaProductoSchemaOnce(), ensureProductInventoryDomainSchemaOnce()]);
     const { Product } = require('../../persistence/models');
     const prod = await Product.findByPk(idProducto);
     if (prod) {
       if (Number(prod.eliminado || 0) === 1) return null;
       const prodName = String(prod.nombre || '').toLowerCase();
       const catName = String(prod.categoria || '').toLowerCase();
-      const isCombo = /combo/i.test(catName) || /combo/i.test(prodName);
+      const tipoProd = String(prod.tipoProducto || '').toUpperCase().trim();
+      const isCombo = tipoProd === 'COMBO' || /combo/i.test(catName) || /combo/i.test(prodName);
       const isSpecialDrink = /batido|smoothie|malteada|jugo natural|frapp|limonada|shake|artesanal|preparad|coctel|cóctel|capuchino|café|cafe/i.test(prodName);
+      const isResale = tipoProd === 'REVENTA';
       const isCommonDrink = !isSpecialDrink && /gaseosa|agua\b|pepsi|coca|sprite|quatro|colombiana|postob|hit\b|cerveza/i.test(prodName);
-      if (isCombo || isCommonDrink) return null;
+      if (isCombo || isResale || isCommonDrink) return null;
     }
 
     const f = await FichaTecnica.findOne({
@@ -435,14 +463,19 @@ class FichaTecnicaService {
       }
 
       const prodName = String(prod.nombre || '').toLowerCase();
+      const tipoProd = String(prod.tipoProducto || '').toUpperCase().trim();
       const isSpecialDrink = /batido|smoothie|malteada|jugo natural|frapp|limonada|shake|artesanal|preparad|coctel|cóctel|capuchino|café|cafe/i.test(prodName) ||
         /batido|smoothie|malteada/i.test(String(prod.descripcion || ''));
+      const isResale = tipoProd === 'REVENTA';
       const isCommonDrink = !isSpecialDrink && /gaseosa|agua\b|pepsi|coca|sprite|quatro|colombiana|postob|hit\b|cerveza/i.test(prodName);
 
-      if (isCombo || isCommonDrink) {
+      if (isCombo || isResale || isCommonDrink) {
         return null;
       }
     }
+
+    const inputDetalles = data.detalles || data.insumos || [];
+    await assertKitchenIngredientsOnly(inputDetalles);
 
     let f = await FichaTecnica.findOne({
       where: {
@@ -508,7 +541,6 @@ class FichaTecnicaService {
       await f.update(updatePayload);
     }
 
-    const inputDetalles = data.detalles || data.insumos || [];
     await DetalleFichaInsumo.destroy({ where: { idFichaTecnica: f.idFichaTecnica } });
 
     if (inputDetalles.length > 0) {
@@ -516,7 +548,7 @@ class FichaTecnicaService {
         idFichaTecnica: f.idFichaTecnica,
         idInsumo: d.idInsumo || d.id,
         cantidad: Number(d.cantidad || 1),
-        unidadMedida: d.unidadMedida || 'und'
+        unidadMedida: normalizeUnit(d.unidadMedida, 'und')
       }));
       await DetalleFichaInsumo.bulkCreate(payload);
     }
@@ -530,6 +562,9 @@ class FichaTecnicaService {
 
   static async saveForVariante(idProducto, idVariante, data) {
     if (!idVariante || !data) return null;
+
+    const inputDetalles = Array.isArray(data.detalles) ? data.detalles : (Array.isArray(data.insumos) ? data.insumos : []);
+    await assertKitchenIngredientsOnly(inputDetalles);
 
     let f = await FichaTecnica.findOne({
       where: {
@@ -595,7 +630,6 @@ class FichaTecnicaService {
       });
     }
 
-    const inputDetalles = Array.isArray(data.detalles) ? data.detalles : (Array.isArray(data.insumos) ? data.insumos : []);
     await DetalleFichaInsumo.destroy({ where: { idFichaTecnica: f.idFichaTecnica } });
 
     const validDetalles = inputDetalles.filter((d) => d && (d.idInsumo || d.id) && Number(d.cantidad) > 0);
@@ -604,7 +638,7 @@ class FichaTecnicaService {
         idFichaTecnica: f.idFichaTecnica,
         idInsumo: Number(d.idInsumo || d.id),
         cantidad: Number(d.cantidad),
-        unidadMedida: d.unidadMedida || 'und'
+        unidadMedida: normalizeUnit(d.unidadMedida, 'und')
       }));
       await DetalleFichaInsumo.bulkCreate(payload);
     }
@@ -624,6 +658,9 @@ class FichaTecnicaService {
   }
 
   static async saveForInsumoPreparado(idPreparado, data, options = {}) {
+    const inputDetalles = data.detalles || data.insumos || data.ingredientes || [];
+    await assertKitchenIngredientsOnly(inputDetalles, options.transaction);
+
     let f = await FichaTecnica.findOne({
       where: { idInsumo: String(idPreparado) },
       include: [
@@ -686,7 +723,6 @@ class FichaTecnicaService {
       await f.update(updatePayload, { transaction: options.transaction });
     }
 
-    const inputDetalles = data.detalles || data.insumos || data.ingredientes || [];
     await DetalleFichaInsumo.destroy({
       where: { idFichaTecnica: f.idFichaTecnica },
       transaction: options.transaction
@@ -697,7 +733,7 @@ class FichaTecnicaService {
         idFichaTecnica: f.idFichaTecnica,
         idInsumo: d.idInsumo || d.id,
         cantidad: Number(d.cantidad || 1),
-        unidadMedida: d.unidadMedida || 'und'
+        unidadMedida: normalizeUnit(d.unidadMedida, 'und')
       }));
       await DetalleFichaInsumo.bulkCreate(payload, { transaction: options.transaction });
     }
