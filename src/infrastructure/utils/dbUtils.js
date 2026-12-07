@@ -1033,10 +1033,28 @@ async function ensureDevolucionSchema() {
     if (!dCodVentReemp || dCodVentReemp.length === 0) {
       await sequelize.query("ALTER TABLE `devolucion` ADD COLUMN `codigoVentaReemplazo` VARCHAR(60) NULL AFTER `idVentaReemplazo`");
     }
+    const [dProdsReemp] = await sequelize.query("SHOW COLUMNS FROM `devolucion` LIKE 'productosReemplazo'");
+    if (!dProdsReemp || dProdsReemp.length === 0) {
+      await sequelize.query("ALTER TABLE `devolucion` ADD COLUMN `productosReemplazo` LONGTEXT NULL AFTER `productosDevueltos`");
+    }
+    const [dAjusteVal] = await sequelize.query("SHOW COLUMNS FROM `devolucion` LIKE 'ajusteValor'");
+    if (!dAjusteVal || dAjusteVal.length === 0) {
+      await sequelize.query("ALTER TABLE `devolucion` ADD COLUMN `ajusteValor` TEXT NULL AFTER `valorDevuelto`");
+    }
     console.log('[DB] ✅ Tabla y columnas de devolucion verificadas/aseguradas.');
   } catch (err) {
     console.warn('[DB Migration] ⚠️ Error asegurando columnas de devolucion:', err.message);
   }
+}
+
+let _devolucionSchemaOncePromise = null;
+async function ensureDevolucionSchemaOnce() {
+  if (!_devolucionSchemaOncePromise) {
+    _devolucionSchemaOncePromise = ensureDevolucionSchema().catch(() => {
+      _devolucionSchemaOncePromise = null;
+    });
+  }
+  return _devolucionSchemaOncePromise;
 }
 
 async function ensureInsumoIvaManualSchema() {
@@ -1572,9 +1590,39 @@ async function ensureInsumoPaqueteSchema() {
       await sequelize.query("ALTER TABLE `insumopreparado` ADD COLUMN `imagen` VARCHAR(255) NULL DEFAULT NULL AFTER `precioAdicion`");
       console.log('[DB Migration] Columna imagen agregada a tabla insumopreparado');
     }
+
+    await ensureInsumoVentaProductoSchema();
   } catch (err) {
     console.warn('[DB Migration] ⚠️ Error asegurando esquema tamanioPaquete/adición:', err.message);
   }
+}
+
+let _insumoVentaProductoSchemaPromise = null;
+async function ensureInsumoVentaProductoSchema() {
+  try {
+    const sequelize = connectDB.sequelize;
+    const [pvCols] = await sequelize.query("SHOW COLUMNS FROM `insumo` LIKE 'precioVenta'");
+    if (!pvCols || pvCols.length === 0) {
+      await sequelize.query("ALTER TABLE `insumo` ADD COLUMN `precioVenta` DECIMAL(10, 2) NOT NULL DEFAULT 0.00 AFTER `precioUnitario`");
+      console.log('[DB Migration] Columna precioVenta agregada a tabla insumo');
+    }
+    const [epCols] = await sequelize.query("SHOW COLUMNS FROM `insumo` LIKE 'esProducto'");
+    if (!epCols || epCols.length === 0) {
+      await sequelize.query("ALTER TABLE `insumo` ADD COLUMN `esProducto` TINYINT(1) NOT NULL DEFAULT 0 AFTER `precioVenta`");
+      console.log('[DB Migration] Columna esProducto agregada a tabla insumo');
+    }
+  } catch (err) {
+    console.warn('[DB Migration] ⚠️ Error asegurando columnas precioVenta/esProducto en insumo:', err.message);
+  }
+}
+
+async function ensureInsumoVentaProductoSchemaOnce() {
+  if (!_insumoVentaProductoSchemaPromise) {
+    _insumoVentaProductoSchemaPromise = ensureInsumoVentaProductoSchema().catch(() => {
+      _insumoVentaProductoSchemaPromise = null;
+    });
+  }
+  return _insumoVentaProductoSchemaPromise;
 }
 
 async function ensureInsumoPaqueteSchemaOnce() {
@@ -1752,6 +1800,7 @@ module.exports = {
   ensureActaRevisionSchema,
   ensureEmpleadoSchema,
   ensureDevolucionSchema,
+  ensureDevolucionSchemaOnce,
   ensureInsumoIvaManualSchema,
   ensurePreciosRealesInsumosYStock,
   ensureVarianteInsumoSchema,
@@ -1762,6 +1811,8 @@ module.exports = {
   ensureValidationPendingDevolucionOnce,
   ensureInsumoPaqueteSchema,
   ensureInsumoPaqueteSchemaOnce,
+  ensureInsumoVentaProductoSchema,
+  ensureInsumoVentaProductoSchemaOnce,
   ensureChazinBrandProductNames,
   cleanupAutoSeededAguaSizeVariant,
   ensureFichaTecnicaPreparadoFKFix,

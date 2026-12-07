@@ -270,6 +270,14 @@ const Insumo = sequelize.define('insumo', {
     type: DataTypes.DECIMAL(10, 2),
     defaultValue: 0
   },
+  precioVenta: {
+    type: DataTypes.DECIMAL(10, 2),
+    defaultValue: 0
+  },
+  esProducto: {
+    type: DataTypes.TINYINT,
+    defaultValue: 0
+  },
   costoPreparacion: {
     type: DataTypes.DECIMAL(10, 2),
     defaultValue: 0
@@ -1278,6 +1286,14 @@ const Devolucion = sequelize.define('devolucion', {
     defaultValue: 'CAMBIO_PRODUCTO'
   },
   productosDevueltos: {
+    type: DataTypes.TEXT,
+    allowNull: true
+  },
+  productosReemplazo: {
+    type: DataTypes.TEXT('long'),
+    allowNull: true
+  },
+  ajusteValor: {
     type: DataTypes.TEXT,
     allowNull: true
   },

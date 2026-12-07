@@ -132,6 +132,8 @@ function formatInsumo(i, options = {}) {
     proximoAVencer: insExpMeta.proximoAVencer,
     unidadMedida: i.unidadMedida,
     precioUnitario: parseFloat(i.precioUnitario || 0),
+    precioVenta: parseFloat(i.precioVenta || 0),
+    esProducto: i.esProducto ? 1 : 0,
     idProveedor: i.idProveedor,
     descripcion: cleanDescripcion,
     estado: i.estado,
@@ -313,6 +315,12 @@ class InsumoService {
       } else {
         where['$categoria.nombre$'] = { [Op.like]: `%${String(filterObj.categoria).trim()}%` };
       }
+    }
+
+    if (filterObj.esProducto !== undefined && filterObj.esProducto !== '' && filterObj.esProducto !== 'Todos') {
+      const epNorm = String(filterObj.esProducto).toLowerCase().trim();
+      if (epNorm === '1' || epNorm === 'true' || epNorm === 'si' || epNorm === 'sí') where.esProducto = 1;
+      else if (epNorm === '0' || epNorm === 'false' || epNorm === 'no') where.esProducto = 0;
     }
 
     if (filterObj.search && String(filterObj.search).trim()) {
@@ -522,6 +530,23 @@ class InsumoService {
 
     const encodedDescripcion = encodeDescripcionWithStockFlag(descripcion || '', controlarStockFlag);
 
+    const rawEsProducto = insumoData.esProducto !== undefined ? insumoData.esProducto : insumoData.es_producto;
+    const esProductoFlag = (rawEsProducto === 1 || rawEsProducto === true || rawEsProducto === '1' || rawEsProducto === 'true') ? 1 : 0;
+    const rawPrecioVenta = insumoData.precioVenta !== undefined ? insumoData.precioVenta : insumoData.precio_venta;
+    const precioVentaVal = rawPrecioVenta !== undefined && rawPrecioVenta !== null && rawPrecioVenta !== ''
+      ? parseFloat(rawPrecioVenta)
+      : 0;
+    if (!Number.isFinite(precioVentaVal) || precioVentaVal < 0) {
+      const error = new Error('El precio de venta debe ser un número válido mayor o igual a 0.');
+      error.statusCode = 400;
+      throw error;
+    }
+    if (esProductoFlag === 1 && precioVentaVal <= 0) {
+      const error = new Error('Si marcas el insumo como "También es producto", debes ingresar un precio de venta mayor a 0.');
+      error.statusCode = 400;
+      throw error;
+    }
+
     const transaction = await database.sequelize.transaction();
     try {
       const insumo = await Insumo.create({
@@ -535,6 +560,8 @@ class InsumoService {
         unidadMedida: unidadMedida || 'und',
         tamanioPaquete: insumoData.tamanioPaquete ? String(insumoData.tamanioPaquete).trim() : null,
         precioUnitario: precioUnitario !== undefined && precioUnitario !== null ? parseFloat(precioUnitario) : 0,
+        precioVenta: precioVentaVal,
+        esProducto: esProductoFlag,
         idProveedor: idProveedor ? parseInt(idProveedor) : null,
         descripcion: encodedDescripcion,
         esAdicion: insumoData.esAdicion ? 1 : 0,
@@ -665,6 +692,29 @@ class InsumoService {
           throw error;
         }
         insumo.precioUnitario = precioParsed;
+      }
+
+      // Precio de venta y marca "También es producto": siempre editables con validación consistente
+      const rawPrecioVentaUpd = insumoData.precioVenta !== undefined ? insumoData.precioVenta : insumoData.precio_venta;
+      const rawEsProductoUpd = insumoData.esProducto !== undefined ? insumoData.esProducto : insumoData.es_producto;
+      if (rawPrecioVentaUpd !== undefined && rawPrecioVentaUpd !== null && rawPrecioVentaUpd !== '') {
+        const pvParsed = parseFloat(rawPrecioVentaUpd);
+        if (!Number.isFinite(pvParsed) || pvParsed < 0) {
+          const error = new Error('El precio de venta debe ser un número válido mayor o igual a 0.');
+          error.statusCode = 400;
+          throw error;
+        }
+        insumo.precioVenta = pvParsed;
+      } else if (rawPrecioVentaUpd === '' || rawPrecioVentaUpd === null) {
+        insumo.precioVenta = 0;
+      }
+      if (rawEsProductoUpd !== undefined) {
+        insumo.esProducto = (rawEsProductoUpd === 1 || rawEsProductoUpd === true || rawEsProductoUpd === '1' || rawEsProductoUpd === 'true') ? 1 : 0;
+      }
+      if (Number(insumo.esProducto || 0) === 1 && parseFloat(insumo.precioVenta || 0) <= 0) {
+        const error = new Error('Si el insumo está marcado como "También es producto", debes ingresar un precio de venta mayor a 0.');
+        error.statusCode = 400;
+        throw error;
       }
 
       // ── Campos editables: Stock Mínimo, Stock Máximo, Descripción, Estado, IVA y Adición ──

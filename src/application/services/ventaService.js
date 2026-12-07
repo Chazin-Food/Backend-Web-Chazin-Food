@@ -34,7 +34,8 @@ const {
 } = require('../../infrastructure/utils/observationInsumoUtils');
 const {
   sanitizeChazinBrandName,
-  isDrinkInsumoOrProduct
+  isDrinkInsumoOrProduct,
+  resolveDrinkInsumoWithSize
 } = require('../../infrastructure/utils/brandAndDrinkUtils');
 
 let lastWompiExpirationSweepMs = 0;
@@ -783,6 +784,35 @@ class VentaService {
       codigoDevolucionAsociada: obsData.codigoDevolucionAsociada || null,
       idVentaOriginal: obsData.idVentaOriginal || null,
       codigoVentaOriginal: obsData.codigoVentaOriginal || null,
+      productosDevueltosResumen: Array.isArray(obsData.productosDevueltosResumen) ? obsData.productosDevueltosResumen : null,
+      productosReemplazoResumen: Array.isArray(obsData.productosReemplazoResumen) ? obsData.productosReemplazoResumen : null,
+      ajusteValorDevolucion: obsData.ajusteValorDevolucion || null,
+      devolucionesAsociadas: Array.isArray(v.devoluciones)
+        ? v.devoluciones.map((d) => {
+            const dp = typeof d?.toJSON === 'function' ? d.toJSON() : { ...d };
+            let pDev = dp.productosDevueltos;
+            if (typeof pDev === 'string') { try { pDev = JSON.parse(pDev); } catch (_) { pDev = []; } }
+            let pReemp = dp.productosReemplazo;
+            if (typeof pReemp === 'string') { try { pReemp = JSON.parse(pReemp); } catch (_) { pReemp = []; } }
+            let aj = dp.ajusteValor;
+            if (typeof aj === 'string') { try { aj = JSON.parse(aj); } catch (_) { aj = null; } }
+            return {
+              idDevolucion: dp.idDevolucion,
+              codigoDevolucion: `DEV-${String(dp.idDevolucion || 0).padStart(4, '0')}`,
+              estado: dp.estado,
+              motivo: dp.motivo,
+              tipoResolucion: dp.tipoResolucion,
+              valorDevuelto: Number(dp.valorDevuelto || 0),
+              estadoReembolso: dp.estadoReembolso || null,
+              idVentaReemplazo: dp.idVentaReemplazo || null,
+              codigoVentaReemplazo: dp.codigoVentaReemplazo || (dp.idVentaReemplazo ? `VEN-${String(dp.idVentaReemplazo).padStart(4, '0')}` : null),
+              productosDevueltos: Array.isArray(pDev) ? pDev : [],
+              productosReemplazo: Array.isArray(pReemp) ? pReemp : [],
+              ajusteValor: aj && typeof aj === 'object' ? aj : null,
+              fecha: dp.fecha || null
+            };
+          })
+        : [],
       telefono: obsData.telefono || obsData.celular || clienteUser?.telefono || null,
       saldoPendienteAdicional: Number(obsData.saldoPendienteAdicional || 0),
       pagosAdicionales: Array.isArray(obsData.pagosAdicionales) ? obsData.pagosAdicionales : [],
@@ -1010,7 +1040,9 @@ class VentaService {
     const where = {};
     this._applyFilters(where, filterObj, Op);
 
-    const { Variante, Product, DetalleVentaAdicion, Adicion } = require('../../persistence/models');
+    const { Variante, Product, DetalleVentaAdicion, Adicion, Devolucion } = require('../../persistence/models');
+    const { ensureDevolucionSchemaOnce } = require('../../infrastructure/utils/dbUtils');
+    await ensureDevolucionSchemaOnce();
     const include = [
       { 
         model: Cliente, 
@@ -1022,6 +1054,13 @@ class VentaService {
         as: 'usuario', 
         attributes: ['idUsuario', 'nombre', 'apellidos', 'email', 'estado', 'idRol'],
         include: [{ model: Role, as: 'rolInfo', attributes: ['idRol', 'nombre'] }]
+      },
+      {
+        model: Devolucion,
+        as: 'devoluciones',
+        separate: true,
+        attributes: ['idDevolucion', 'estado', 'motivo', 'tipoResolucion', 'valorDevuelto', 'estadoReembolso', 'idVentaReemplazo', 'codigoVentaReemplazo', 'productosDevueltos', 'productosReemplazo', 'ajusteValor', 'fecha'],
+        required: false
       },
       { 
         model: DetalleVentaProducto, 
@@ -1288,7 +1327,9 @@ class VentaService {
   }
 
   static async getById(id) {
-    const { Variante, Product, FichaTecnica, DetalleFichaInsumo, Insumo, DetalleVentaAdicion, Adicion } = require('../../persistence/models');
+    const { Variante, Product, FichaTecnica, DetalleFichaInsumo, Insumo, DetalleVentaAdicion, Adicion, Devolucion } = require('../../persistence/models');
+    const { ensureDevolucionSchemaOnce } = require('../../infrastructure/utils/dbUtils');
+    await ensureDevolucionSchemaOnce();
     const v = await Venta.findByPk(id, {
       include: [
         { 
@@ -1297,6 +1338,13 @@ class VentaService {
           include: [{ model: User, as: 'usuario', attributes: ['idUsuario', 'nombre', 'apellidos'] }]
         },
         { model: User, as: 'usuario', attributes: ['idUsuario', 'nombre', 'apellidos'] },
+        {
+          model: Devolucion,
+          as: 'devoluciones',
+          separate: true,
+          attributes: ['idDevolucion', 'estado', 'motivo', 'tipoResolucion', 'valorDevuelto', 'estadoReembolso', 'idVentaReemplazo', 'codigoVentaReemplazo', 'productosDevueltos', 'productosReemplazo', 'ajusteValor', 'fecha'],
+          required: false
+        },
         { 
           model: DetalleVentaProducto, 
           as: 'detalles',
@@ -1856,6 +1904,9 @@ class VentaService {
       codigoDevolucionAsociada: data.codigoDevolucionAsociada || parsedObs.codigoDevolucionAsociada || null,
       idVentaOriginal: data.idVentaOriginal || parsedObs.idVentaOriginal || null,
       codigoVentaOriginal: data.codigoVentaOriginal || parsedObs.codigoVentaOriginal || null,
+      ...(Array.isArray(data.productosDevueltosResumen) ? { productosDevueltosResumen: data.productosDevueltosResumen } : {}),
+      ...(Array.isArray(data.productosReemplazoResumen) ? { productosReemplazoResumen: data.productosReemplazoResumen } : {}),
+      ...(data.ajusteValorDevolucion ? { ajusteValorDevolucion: data.ajusteValorDevolucion } : {}),
       aprobadoPorUsuarioId: data.aprobadoPorUsuarioId || parsedObs.aprobadoPorUsuarioId || null,
       ...(parsedObs.wompiReference ? { wompiReference: parsedObs.wompiReference, esIntencionWompi: true } : {}),
       ...(parsedObs.moneda ? { moneda: parsedObs.moneda } : {}),
@@ -2492,6 +2543,28 @@ class VentaService {
           continue;
         }
 
+        // Validar que cualquier adición/topping siga habilitada como esAdicion === 1 en BD
+        const isExplicitNonAdicionCreate =
+          insumo.esAdicion !== undefined
+            ? Number(insumo.esAdicion) !== 1
+            : !(Number(insumo.precioAdicion || 0) > 0);
+        if (dm.sourceType === 'ADICION' && !esDevolucion && isExplicitNonAdicionCreate) {
+          if (!aggregatedByInsumo.has(dm.idInsumo)) {
+            aggregatedByInsumo.set(dm.idInsumo, {
+              insumo,
+              totalRequired: 0,
+              unit: insumo.unidadMedida || 'und',
+              affectedProducts: new Set(),
+              missingInsumo: false,
+              adicionNoHabilitada: true
+            });
+          } else {
+            aggregatedByInsumo.get(dm.idInsumo).adicionNoHabilitada = true;
+          }
+          aggregatedByInsumo.get(dm.idInsumo).affectedProducts.add(`Adición "${insumo.nombre}"`);
+          continue;
+        }
+
         // Respetar Mise & Place: si el cliente quitó este ingrediente ("Sin ..." en ítem o en observaciones del pedido),
         // no bloquea la venta, no se descuenta de inventario FEFO y queda registrado para la comanda de cocina.
         const dishInsumosForItem =
@@ -2561,6 +2634,19 @@ class VentaService {
               insumoNombre: `Insumo #${idIns}`,
               productos,
               motivo: 'INSUMO_NO_ENCONTRADO'
+            });
+            continue;
+          }
+
+          if (agg.adicionNoHabilitada) {
+            stockConflicts.push({
+              idInsumo: idIns,
+              insumoNombre: agg.insumo.nombre,
+              productos,
+              motivo: 'INSUMO_INACTIVO',
+              stockVigente: 0,
+              requerido: agg.totalRequired || 1,
+              unidad: agg.unit
             });
             continue;
           }
@@ -3217,9 +3303,35 @@ class VentaService {
 
     const isExplicitOriginal = rawText.includes('original') || rawText.includes('clásica') || rawText.includes('clasica') || rawText.includes('regular');
     const hasDietKeyword = rawText.includes('sin azúcar') || rawText.includes('sin azucar') || rawText.includes('light') || rawText.includes('zero') || rawText.includes('black');
+    const hasNonStandardDrinkSize = /\b(1[.,]5\s*l|2[.,]5\s*l|2\s*l|3\s*l|litro|litros|familiar|lata|330\s*ml|355\s*ml|600\s*ml|1000\s*ml)\b/i.test(rawText);
 
     const isCoca = (targetProductId === 8) || (d.idProducto === 8) || (d.idProducto === 16) || rawText.includes('coca');
     const isPepsi = (targetProductId === 11) || (d.idProducto === 11) || rawText.includes('pepsi');
+
+    // 0. Si es una bebida con presentación explícita distinta a 400ml (ej. 1.5L, 2.5L, lata), resolver por tamaño exacto primero
+    if (hasNonStandardDrinkSize) {
+      try {
+        const allDrinksIns = await Insumo.findAll({
+          where: { eliminado: 0 },
+          attributes: ['idInsumo', 'nombre', 'estado', 'eliminado'],
+          ...txOpt
+        }).catch(() => []);
+        const sizedInsumoId = resolveDrinkInsumoWithSize(
+          d.observaciones || d.observacion || d.sabor || d.saborSeleccionado || '',
+          d.nombre || '',
+          targetProductId || d.idProducto || null,
+          allDrinksIns
+        );
+        if (sizedInsumoId) {
+          const matchedDrinkIns = allDrinksIns.find((ins) => Number(ins.idInsumo) === Number(sizedInsumoId));
+          return {
+            directInsumoId: Number(sizedInsumoId),
+            targetProductId: targetProductId || d.idProducto || null,
+            resolvedName: matchedDrinkIns?.nombre || d.nombre || 'Bebida'
+          };
+        }
+      } catch (_) {}
+    }
 
     // 1. Caso Coca-Cola: Distinguir con total precisión entre Original y Sin Azúcar / Light
     if (isCoca) {
@@ -3448,13 +3560,19 @@ class VentaService {
         }
         if (lookupName) {
           const allInsumosFallback = await Insumo.findAll({
-            attributes: ['idInsumo', 'nombre'],
+            where: { eliminado: 0 },
+            attributes: ['idInsumo', 'nombre', 'esProducto', 'estado'],
             ...txOpt
           }).catch(() => []);
-          const matchedByName = allInsumosFallback.find(ins => {
-            const iName = String(ins.nombre || '').toLowerCase().trim();
-            return iName && (iName === lookupName || (lookupName.startsWith(iName) && iName.length >= 6));
-          });
+          const matchedByName =
+            allInsumosFallback.find(ins => {
+              const iName = String(ins.nombre || '').toLowerCase().trim();
+              return Number(ins.esProducto || 0) === 1 && iName && (iName === lookupName || (lookupName.startsWith(iName) && iName.length >= 6));
+            }) ||
+            allInsumosFallback.find(ins => {
+              const iName = String(ins.nombre || '').toLowerCase().trim();
+              return iName && (iName === lookupName || (lookupName.startsWith(iName) && iName.length >= 6));
+            });
           if (matchedByName) {
             return {
               directInsumoId: Number(matchedByName.idInsumo),
@@ -4234,11 +4352,27 @@ class VentaService {
           });
         } else if (comboItems.length > 0) {
           itemHasInventorySource = true;
+          const comboDrinksChosenAdd = Array.isArray(d.bebidasDelCombo)
+            ? d.bebidasDelCombo.filter((b) => b && (b.idProducto || b.id) && Number(b.cantidad || 0) > 0)
+            : [];
+          const hasExplicitComboDrinksAdd = comboDrinksChosenAdd.length > 0;
           for (const ci of comboItems) {
             const childProdId = Number(ci.idProducto || ci.id);
             const childQty = Math.max(1, Number(ci.cantidad || 1)) * safeDetalleQty;
             if (!childProdId || !(childQty > 0)) continue;
             const childProd = await Product.findByPk(childProdId, { transaction: t }).catch(() => null);
+            if (!childProd || Number(childProd.estado) === 0 || Number(childProd.eliminado || 0) === 1) {
+              const err = new Error(`El combo "${prodDisplayName}" contiene un producto agotado o inactivo ("${childProd?.nombre || `#${childProdId}`}").`);
+              err.statusCode = 409;
+              err.code = 'INSUFFICIENT_STOCK';
+              throw err;
+            }
+            if (
+              hasExplicitComboDrinksAdd &&
+              isDrinkInsumoOrProduct({ idProducto: childProdId, nombre: childProd.nombre })
+            ) {
+              continue;
+            }
             const childRecipe = await VentaService.resolveRecipeOrInsumoForDetail(
               { idProducto: childProdId, cantidad: childQty, nombre: childProd?.nombre },
               null,
@@ -4280,6 +4414,65 @@ class VentaService {
                     trazabilidadDetalleFn: (qtyDesc, unit, _insName, ventaId) =>
                       `Adición a Venta #${ventaId} (Combo ${prodDisplayName}): ${qtyDesc.toFixed(2)} ${unit}`
                   });
+                }
+              }
+            }
+          }
+          // Validar también bebidas elegidas en combos (bebidasDelCombo)
+          if (hasExplicitComboDrinksAdd) {
+            for (const cd of comboDrinksChosenAdd) {
+              const cdProdId = Number(cd.idProducto || cd.id || 0);
+              const cdQty = Math.max(0, Math.floor(Number(cd.cantidad || 0)));
+              if (!cdProdId || cdQty <= 0) continue;
+              const cdProd = await Product.findByPk(cdProdId, { transaction: t }).catch(() => null);
+              if (!cdProd || Number(cdProd.estado) === 0 || Number(cdProd.eliminado || 0) === 1) {
+                const err = new Error(`La bebida "${cdProd?.nombre || cd?.nombre || `#${cdProdId}`}" del combo "${prodDisplayName}" no está disponible.`);
+                err.statusCode = 409;
+                err.code = 'INSUFFICIENT_STOCK';
+                throw err;
+              }
+              const cdRecipe = await VentaService.resolveRecipeOrInsumoForDetail(
+                { idProducto: cdProdId, cantidad: cdQty, nombre: cdProd.nombre },
+                null,
+                cdProdId,
+                { transaction: t }
+              );
+              if (cdRecipe.directInsumoId) {
+                allDemands.push({
+                  idInsumo: Number(cdRecipe.directInsumoId),
+                  rawCantidad: 1,
+                  recipeUnit: 'und',
+                  multiplierQty: cdQty,
+                  sourceType: 'COMBO_BEBIDA',
+                  productName: prodDisplayName,
+                  childProductName: cdProd.nombre,
+                  detailItem: d,
+                  obsProdItem: d,
+                  checkMiseEnPlace: false,
+                  trazabilidadTipo: 'CONSUMO_VENTA',
+                  trazabilidadDetalleFn: (qtyDesc, unit, insName, ventaId) =>
+                    `Adición a Venta #${ventaId} (Bebida Combo ${prodDisplayName}): ${qtyDesc.toFixed(2)} ${unit} de ${insName}`
+                });
+              } else if (cdRecipe.ficha && Array.isArray(cdRecipe.ficha.detalles)) {
+                for (const det of cdRecipe.ficha.detalles) {
+                  const cantPorBebida = Number(det.cantidad || 0);
+                  if (cantPorBebida > 0 && det.idInsumo) {
+                    allDemands.push({
+                      idInsumo: Number(det.idInsumo),
+                      rawCantidad: cantPorBebida,
+                      recipeUnit: det.unidadMedida || 'und',
+                      multiplierQty: cdQty,
+                      sourceType: 'COMBO_BEBIDA',
+                      productName: prodDisplayName,
+                      childProductName: cdProd.nombre,
+                      detailItem: d,
+                      obsProdItem: d,
+                      checkMiseEnPlace: false,
+                      trazabilidadTipo: 'CONSUMO_VENTA',
+                      trazabilidadDetalleFn: (qtyDesc, unit, insName, ventaId) =>
+                        `Adición a Venta #${ventaId} (Bebida Combo ${prodDisplayName}): ${qtyDesc.toFixed(2)} ${unit} de ${insName}`
+                    });
+                  }
                 }
               }
             }
@@ -4378,6 +4571,17 @@ class VentaService {
         if (!insumo) {
           const err = new Error(`No se encontró el insumo requerido para "${dm.productName}".`);
           err.statusCode = 409;
+          err.code = 'INSUFFICIENT_STOCK';
+          throw err;
+        }
+        const isExplicitNonAdicionAdd =
+          insumo.esAdicion !== undefined
+            ? Number(insumo.esAdicion) !== 1
+            : !(Number(insumo.precioAdicion || 0) > 0);
+        if (dm.sourceType === 'ADICION' && isExplicitNonAdicionAdd) {
+          const err = new Error(`La adición/topping "${insumo.nombre}" no está habilitada para la venta.`);
+          err.statusCode = 409;
+          err.code = 'INSUFFICIENT_STOCK';
           throw err;
         }
         if (
@@ -4423,14 +4627,38 @@ class VentaService {
         const lotesIns = lockedLotesByInsumo.get(idIns) || [];
         const breakdown = computeInsumoStockBreakdown(agg.insumo, lotesIns, hoyColombia);
         if (breakdown.isInactive) {
-          stockConflicts.push({ idInsumo: idIns, productos: Array.from(agg.affectedProducts), motivo: 'INSUMO_INACTIVO' });
+          stockConflicts.push({
+            idInsumo: idIns,
+            insumoNombre: agg.insumo.nombre,
+            productos: Array.from(agg.affectedProducts),
+            motivo: 'INSUMO_INACTIVO',
+            stockVigente: 0,
+            requerido: agg.totalRequired,
+            unidad: agg.unit
+          });
         } else if (breakdown.controlarStock && breakdown.stockVigente + EPSILON < agg.totalRequired) {
-          stockConflicts.push({ idInsumo: idIns, productos: Array.from(agg.affectedProducts), motivo: 'STOCK_INSUFICIENTE' });
+          stockConflicts.push({
+            idInsumo: idIns,
+            insumoNombre: agg.insumo.nombre,
+            productos: Array.from(agg.affectedProducts),
+            motivo: breakdown.stockVencido > EPSILON && breakdown.stockVigente <= EPSILON
+              ? 'LOTES_VENCIDOS'
+              : 'STOCK_INSUFICIENTE',
+            stockVigente: breakdown.stockVigente,
+            stockVencido: breakdown.stockVencido,
+            requerido: agg.totalRequired,
+            unidad: agg.unit
+          });
         }
       }
       if (stockConflicts.length > 0) {
         const affected = Array.from(new Set(stockConflicts.flatMap((c) => c.productos))).map((n) => `"${n}"`).join(', ');
-        const err = new Error(`Stock insuficiente para agregar ${affected} al pedido.`);
+        const hasExpired = stockConflicts.some((c) => c.motivo === 'LOTES_VENCIDOS');
+        const err = new Error(
+          hasExpired
+            ? `No se puede agregar ${affected}: uno o más insumos dependientes tienen lotes vencidos sin stock vigente.`
+            : `Stock insuficiente o agotado para agregar ${affected} al pedido.`
+        );
         err.statusCode = 409;
         err.code = 'INSUFFICIENT_STOCK';
         err.productosAgotados = stockConflicts;

@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { cacheResponse } = require('../../infrastructure/utils/apiCache');
-const cacheAdiciones = cacheResponse('adiciones', { ttlMs: 60000, cacheControl: 'public, max-age=30, stale-while-revalidate=60' });
+const cacheAdiciones = cacheResponse('adiciones', { ttlMs: 5000, cacheControl: 'private, max-age=0, must-revalidate' });
 const adicionController = require('../controllers/adicionController');
 const { protect, requirePrivilege } = require('../../infrastructure/middlewares/authMiddleware');
 

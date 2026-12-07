@@ -3,6 +3,7 @@ const { Compra, DetalleCompraInsumo, Proveedor, Insumo, LoteInsumo, User, sequel
 const TrazabilidadService = require('./trazabilidadService');
 const { parsePaginationParams, buildPaginatedResponse } = require('../../infrastructure/utils/paginationUtils');
 const { getColombiaDateISO, extractDateOnlyISO } = require('../../infrastructure/utils/colombiaDateUtils');
+const { ensureInsumoVentaProductoSchemaOnce } = require('../../infrastructure/utils/dbUtils');
 
 const ESTADO_RECIBIDA = 'RECIBIDA';
 const ESTADO_PENDIENTE = 'PENDIENTE';
@@ -51,6 +52,9 @@ function formatCompraInsumo(insumoObj) {
     idInsumo: raw.idInsumo,
     nombre: raw.nombre,
     unidadMedida: raw.unidadMedida,
+    precioUnitario: parseFloat(raw.precioUnitario || 0),
+    precioVenta: parseFloat(raw.precioVenta || 0),
+    esProducto: raw.esProducto ? 1 : 0,
     controlarStock,
     stock: stockActual,
     stockMinimo,
@@ -126,6 +130,7 @@ function calcularInversionNetaCompra(estado, total, detallesCancelacion) {
 
 class CompraService {
   static async getAll(filterObj = {}) {
+    await ensureInsumoVentaProductoSchemaOnce();
     const { isPaginated, page, limit, offset } = parsePaginationParams(filterObj, { defaultLimit: 5, maxLimit: 100 });
     const where = {};
     const andClauses = [];
@@ -161,7 +166,7 @@ class CompraService {
           model: DetalleCompraInsumo,
           as: 'detalles',
           separate: true,
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'stock', 'stockMinimo', 'stockMaximo', 'descripcion'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'stock', 'stockMinimo', 'stockMaximo', 'descripcion'] }]
         },
         { model: LoteInsumo, as: 'lotes', separate: true, required: false }
       ],
@@ -310,13 +315,14 @@ class CompraService {
   }
 
   static async getById(id) {
+    await ensureInsumoVentaProductoSchemaOnce();
     const c = await Compra.findByPk(id, {
       include: [
         { model: Proveedor, as: 'proveedor', attributes: ['idProveedor', 'nombre', 'nombreContacto', 'telefono', 'correo'] },
         { model: User, as: 'usuarioCancelacion', attributes: ['idUsuario', 'nombre', 'apellidos'], required: false },
         {
           model: DetalleCompraInsumo, as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'stock', 'stockMinimo', 'stockMaximo', 'descripcion'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'stock', 'stockMinimo', 'stockMaximo', 'descripcion'] }]
         },
         { model: LoteInsumo, as: 'lotes', required: false }
       ]
