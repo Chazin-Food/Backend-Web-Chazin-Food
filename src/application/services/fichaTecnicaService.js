@@ -5,19 +5,21 @@ const {
   ensureInsumoVentaProductoSchemaOnce,
   ensureProductInventoryDomainSchemaOnce
 } = require('../../infrastructure/utils/dbUtils');
-const { normalizeUnit } = require('../../infrastructure/utils/unitUtils');
+const { normalizeUnit, resolveInventoryItemType } = require('../../infrastructure/utils/unitUtils');
 
 async function assertKitchenIngredientsOnly(inputDetalles = [], transaction = undefined) {
   if (!Array.isArray(inputDetalles) || inputDetalles.length === 0 || typeof Insumo.findAll !== 'function') return;
   const ids = [...new Set(inputDetalles.map((d) => Number(d.idInsumo || d.id)).filter((n) => Number.isFinite(n) && n > 0))];
   if (ids.length === 0) return;
   const rows = await Insumo.findAll({
-    where: { idInsumo: ids, esProducto: 1 },
+    where: { idInsumo: ids },
     attributes: ['idInsumo', 'nombre', 'esProducto'],
     raw: true,
     ...(transaction ? { transaction } : {})
   }).catch(() => []);
-  const resaleRows = (rows || []).filter((r) => Number(r?.esProducto || 0) === 1 && ids.includes(Number(r.idInsumo)));
+  const resaleRows = (rows || []).filter(
+    (r) => ids.includes(Number(r.idInsumo)) && resolveInventoryItemType(r) === 'PRODUCTO_REVENTA'
+  );
   if (resaleRows.length > 0) {
     const nombres = resaleRows.map((r) => `"${r.nombre || `#${r.idInsumo}`}"`).join(', ');
     const error = new Error(`Los productos de reventa (${nombres}) no pueden agregarse como ingredientes de cocina en una ficha técnica.`);

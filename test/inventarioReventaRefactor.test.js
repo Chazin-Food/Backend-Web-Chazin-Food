@@ -42,45 +42,36 @@ test('unitUtils: normaliza variantes dispares a códigos canónicos y convierte 
   assert.equal(resolveInventoryItemType({ esProducto: 0 }), 'INSUMO_COCINA');
 });
 
-test('InsumoService.getAll filtra por tipoItem (INSUMO_COCINA vs PRODUCTO_REVENTA vs TODOS) y expone tipoItem normalizado', async () => {
+test('InsumoService.getAll filtra por tipoItem (INSUMO_COCINA vs PRODUCTO_REVENTA vs TODOS) incluso en bebidas históricas con esProducto=0', async () => {
   const { Insumo } = models;
   const origFindAll = Insumo.findAll;
   const origGetComprasMap = InsumoService.getComprasMap;
   const origGetPreparadoSet = InsumoService.getPreparadoSet;
   const origCheckVenc = InsumoService.checkVencimientos;
 
-  const capturedWheres = [];
   try {
     InsumoService.checkVencimientos = async () => [];
     InsumoService.getComprasMap = async () => new Map();
     InsumoService.getPreparadoSet = async () => new Set();
-    Insumo.findAll = async (opts) => {
-      capturedWheres.push(opts.where);
-      const rows = [
-        { idInsumo: 1, nombre: 'Carne Res', unidadMedida: 'Kg', esProducto: 0, stock: 10, stockMinimo: 2, stockMaximo: 50, estado: 1, lotes: [] },
-        { idInsumo: 48, nombre: 'Gaseosa Naranja Postobón 400ml', unidadMedida: 'Unidad', esProducto: 1, stock: 30, stockMinimo: 10, stockMaximo: 80, precioVenta: 4500, estado: 1, lotes: [] }
-      ];
-      if (opts.where.esProducto !== undefined) {
-        return rows.filter((r) => r.esProducto === opts.where.esProducto);
-      }
-      return rows;
-    };
+    Insumo.findAll = async () => [
+      { idInsumo: 1, nombre: 'Carne Res', unidadMedida: 'Kg', esProducto: 0, stock: 10, stockMinimo: 2, stockMaximo: 50, estado: 1, lotes: [] },
+      { idInsumo: 29, nombre: 'Coca-Cola Original 400ml', unidadMedida: 'und', esProducto: 0, stock: 50, stockMinimo: 10, stockMaximo: 100, precioVenta: 4500, estado: 1, categoria: { nombre: 'Bebidas Embotelladas' }, lotes: [] },
+      { idInsumo: 48, nombre: 'Gaseosa Naranja Postobón 400ml', unidadMedida: 'Unidad', esProducto: 0, stock: 30, stockMinimo: 10, stockMaximo: 80, precioVenta: 4500, estado: 1, categoria: { nombre: 'Salsas y Aderezos' }, lotes: [] }
+    ];
 
     const soloCocina = await InsumoService.getAll({ tipoItem: 'INSUMO_COCINA' });
-    assert.equal(capturedWheres[0].esProducto, 0);
     assert.equal(soloCocina.length, 1);
+    assert.equal(soloCocina[0].idInsumo, 1);
     assert.equal(soloCocina[0].tipoItem, 'INSUMO_COCINA');
     assert.equal(soloCocina[0].unidadMedida, 'kg');
 
     const soloReventa = await InsumoService.getAll({ tipoItem: 'PRODUCTO_REVENTA' });
-    assert.equal(capturedWheres[1].esProducto, 1);
-    assert.equal(soloReventa.length, 1);
-    assert.equal(soloReventa[0].tipoItem, 'PRODUCTO_REVENTA');
-    assert.equal(soloReventa[0].unidadMedida, 'und');
+    assert.equal(soloReventa.length, 2);
+    assert.ok(soloReventa.every((r) => r.tipoItem === 'PRODUCTO_REVENTA' && r.esProducto === 1));
+    assert.equal(soloReventa[1].unidadMedida, 'und');
 
     const todos = await InsumoService.getAll({ tipoItem: 'TODOS' });
-    assert.equal(capturedWheres[2].esProducto, undefined);
-    assert.equal(todos.length, 2);
+    assert.equal(todos.length, 3);
   } finally {
     Insumo.findAll = origFindAll;
     InsumoService.getComprasMap = origGetComprasMap;
@@ -264,7 +255,8 @@ test('DashboardService._getInsumosStockCritico consulta columnas reales de LoteI
 
   try {
     Insumo.findAll = async (opts) => {
-      capturedIncludeAttrs = opts.include?.[0]?.attributes || [];
+      const lotesInclude = (opts.include || []).find((inc) => inc.as === 'lotes');
+      capturedIncludeAttrs = lotesInclude?.attributes || [];
       return [
         {
           idInsumo: 14,
@@ -284,7 +276,7 @@ test('DashboardService._getInsumosStockCritico consulta columnas reales de LoteI
           stockMinimo: 10,
           stockMaximo: 80,
           unidadMedida: 'Unidad',
-          esProducto: 1,
+          esProducto: 0,
           descripcion: '',
           lotes: [{ idLote: 2, idInsumo: 48, cantidad: 4, cantidadDisponible: 4, fechaVencimiento: '2099-12-31', estado: 'ACTIVO' }]
         },

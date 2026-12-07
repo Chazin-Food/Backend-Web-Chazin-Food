@@ -3,7 +3,7 @@ const { InsumoPreparado, DetalleInsumoPreparadoInsumo, Insumo, LoteInsumo, Ficha
 const { getColombiaDateISO } = require('../../infrastructure/utils/colombiaDateUtils');
 const { computeInsumoStockBreakdown, groupLotesByInsumo } = require('../../infrastructure/utils/stockFefoUtils');
 const { ensureInsumoPaqueteSchemaOnce, ensureFichaTecnicaPreparadoFKFixOnce } = require('../../infrastructure/utils/dbUtils');
-const { normalizeUnit, parsePackageSize, convertUnits } = require('../../infrastructure/utils/unitUtils');
+const { normalizeUnit, parsePackageSize, convertUnits, resolveInventoryItemType } = require('../../infrastructure/utils/unitUtils');
 
 function parsePaqueteSize(tamanioPaquete) {
   return parsePackageSize(tamanioPaquete);
@@ -31,11 +31,13 @@ async function assertNoResaleIngredients(itemsList) {
   const ids = [...new Set(itemsList.map((i) => Number(i.idInsumo || i.id)).filter((n) => Number.isFinite(n) && n > 0))];
   if (ids.length === 0) return;
   const rows = await Insumo.findAll({
-    where: { idInsumo: ids, esProducto: 1 },
+    where: { idInsumo: ids },
     attributes: ['idInsumo', 'nombre', 'esProducto'],
     raw: true
   }).catch(() => []);
-  const resaleRows = (rows || []).filter((r) => Number(r?.esProducto || 0) === 1 && ids.includes(Number(r.idInsumo)));
+  const resaleRows = (rows || []).filter(
+    (r) => ids.includes(Number(r.idInsumo)) && resolveInventoryItemType(r) === 'PRODUCTO_REVENTA'
+  );
   if (resaleRows.length > 0) {
     const nombres = resaleRows.map((r) => `"${r.nombre || `#${r.idInsumo}`}"`).join(', ');
     const error = new Error(`No puedes usar productos de reventa (${nombres}) como ingredientes de un insumo preparado de cocina.`);

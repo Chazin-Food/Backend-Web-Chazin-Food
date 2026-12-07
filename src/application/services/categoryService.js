@@ -1,33 +1,38 @@
-const { fn, col } = require('sequelize');
 const { CategoriaInsumo, Insumo } = require('../../persistence/models');
 const { ensureZanahoriaInsumoRealOnce } = require('../../infrastructure/utils/dbUtils');
+const { resolveInventoryItemType, isResaleCategoryName } = require('../../infrastructure/utils/unitUtils');
 
 class CategoryService {
   static async getAllCategories() {
     await ensureZanahoriaInsumoRealOnce();
-    const [categories, conteos, conteosCocina] = await Promise.all([
+    const [categories, activeInsumos] = await Promise.all([
       CategoriaInsumo.findAll(),
       Insumo.findAll({
         where: { eliminado: 0 },
-        attributes: ['idCategoriaInsumo', [fn('COUNT', col('idInsumo')), 'cantidad']],
-        group: ['idCategoriaInsumo'],
-        raw: true
-      }).catch(() => []),
-      Insumo.findAll({
-        where: { eliminado: 0, esProducto: 0 },
-        attributes: ['idCategoriaInsumo', [fn('COUNT', col('idInsumo')), 'cantidad']],
-        group: ['idCategoriaInsumo'],
+        attributes: ['idInsumo', 'idCategoriaInsumo', 'nombre', 'esProducto'],
         raw: true
       }).catch(() => [])
     ]);
-    const conteoMap = new Map(
-      conteos.map(c => [Number(c.idCategoriaInsumo), Number(c.cantidad || 0)])
-    );
-    const conteoCocinaMap = new Map(
-      conteosCocina.map(c => [Number(c.idCategoriaInsumo), Number(c.cantidad || 0)])
-    );
+
+    const catNameById = new Map(categories.map((cat) => [Number(cat.id), cat.nombre || '']));
+    const conteoTotalMap = new Map();
+    const conteoCocinaMap = new Map();
+
+    for (const row of activeInsumos || []) {
+      const catId = Number(row.idCategoriaInsumo || 0);
+      if (!catId) continue;
+      conteoTotalMap.set(catId, (conteoTotalMap.get(catId) || 0) + 1);
+      const tipo = resolveInventoryItemType({
+        ...row,
+        categoria: catNameById.get(catId) || ''
+      });
+      if (tipo !== 'PRODUCTO_REVENTA') {
+        conteoCocinaMap.set(catId, (conteoCocinaMap.get(catId) || 0) + 1);
+      }
+    }
+
     return categories.map((cat) => {
-      const total = conteoMap.get(Number(cat.id)) || 0;
+      const total = conteoTotalMap.get(Number(cat.id)) || 0;
       const cocina = conteoCocinaMap.get(Number(cat.id)) || 0;
       return {
         id: cat.id,
@@ -36,6 +41,7 @@ class CategoryService {
         descripcion: cat.descripcion || '',
         icon: cat.icon || null,
         estado: cat.estado === 1 || cat.estado === 'Activo' ? 'Activo' : 'Inactivo',
+        esCategoriaReventa: isResaleCategoryName(cat.nombre),
         cantidad: total,
         cantidadInsumosCocina: cocina,
         cantidadReventa: Math.max(0, total - cocina)

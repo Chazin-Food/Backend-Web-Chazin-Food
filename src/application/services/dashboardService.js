@@ -1,4 +1,4 @@
-const { Venta, Insumo, LoteInsumo, Cliente, User, Role, Product, Compra, Resena, DetalleVentaProducto, Variante, Devolucion, sequelize } = require('../../persistence/models');
+const { Venta, Insumo, CategoriaInsumo, LoteInsumo, Cliente, User, Role, Product, Compra, Resena, DetalleVentaProducto, Variante, Devolucion, sequelize } = require('../../persistence/models');
 const { Op } = require('sequelize');
 const {
   computeInsumoStockBreakdown,
@@ -268,8 +268,14 @@ class DashboardService {
         estado: 1,
         eliminado: 0
       },
-      attributes: ['idInsumo', 'nombre', 'stock', 'stockMinimo', 'stockMaximo', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'idProveedor', 'descripcion'],
+      attributes: ['idInsumo', 'idCategoriaInsumo', 'nombre', 'stock', 'stockMinimo', 'stockMaximo', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'idProveedor', 'descripcion'],
       include: [
+        {
+          model: CategoriaInsumo,
+          as: 'categoria',
+          required: false,
+          attributes: ['idCategoriaInsumo', 'nombre']
+        },
         {
           model: LoteInsumo,
           as: 'lotes',

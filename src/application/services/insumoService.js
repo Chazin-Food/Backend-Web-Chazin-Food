@@ -85,6 +85,7 @@ function formatInsumo(i, options = {}) {
   const puedeEliminarse = !tieneStockActivo && !tieneCompras;
   const isDisponible = Number(i.estado) === 1 || i.estado === 'Activo' || i.estado === '1';
 
+  const resolvedTipoItem = resolveInventoryItemType(i);
   return {
     idInsumo: i.idInsumo,
     id: i.idInsumo,
@@ -108,8 +109,8 @@ function formatInsumo(i, options = {}) {
     unidadMedida: normalizeUnit(i.unidadMedida, 'und'),
     precioUnitario: parseFloat(i.precioUnitario || 0),
     precioVenta: parseFloat(i.precioVenta || 0),
-    esProducto: i.esProducto ? 1 : 0,
-    tipoItem: resolveInventoryItemType(i),
+    esProducto: resolvedTipoItem === 'PRODUCTO_REVENTA' ? 1 : 0,
+    tipoItem: resolvedTipoItem,
     idProveedor: i.idProveedor,
     descripcion: cleanDescripcion,
     estado: i.estado,
@@ -292,18 +293,19 @@ class InsumoService {
       }
     }
 
+    let requestedTipoItem = null;
     if (filterObj.esProducto !== undefined && filterObj.esProducto !== '' && filterObj.esProducto !== 'Todos') {
       const epNorm = String(filterObj.esProducto).toLowerCase().trim();
-      if (epNorm === '1' || epNorm === 'true' || epNorm === 'si' || epNorm === 'sí') where.esProducto = 1;
-      else if (epNorm === '0' || epNorm === 'false' || epNorm === 'no') where.esProducto = 0;
+      if (epNorm === '1' || epNorm === 'true' || epNorm === 'si' || epNorm === 'sí') requestedTipoItem = 'PRODUCTO_REVENTA';
+      else if (epNorm === '0' || epNorm === 'false' || epNorm === 'no') requestedTipoItem = 'INSUMO_COCINA';
     }
 
     if (filterObj.tipoItem !== undefined && filterObj.tipoItem !== '' && String(filterObj.tipoItem).toUpperCase().trim() !== 'TODOS') {
       const tipoNorm = String(filterObj.tipoItem).toUpperCase().trim();
       if (tipoNorm === 'INSUMO_COCINA' || tipoNorm === 'INSUMO' || tipoNorm === 'COCINA') {
-        where.esProducto = 0;
+        requestedTipoItem = 'INSUMO_COCINA';
       } else if (tipoNorm === 'PRODUCTO_REVENTA' || tipoNorm === 'REVENTA' || tipoNorm === 'PRODUCTO') {
-        where.esProducto = 1;
+        requestedTipoItem = 'PRODUCTO_REVENTA';
       }
     }
 
@@ -339,6 +341,19 @@ class InsumoService {
     };
 
     if (isPaginated) {
+      if (requestedTipoItem) {
+        const [insumos, comprasMap, preparadoSet] = await Promise.all([
+          Insumo.findAll(queryOptions),
+          this.getComprasMap(),
+          this.getPreparadoSet()
+        ]);
+        const filteredAll = insumos
+          .map(i => formatInsumo(i, { comprasMap, preparadoSet }))
+          .filter(item => item.tipoItem === requestedTipoItem);
+        const sliced = filteredAll.slice(offset, offset + limit);
+        return buildPaginatedResponse(sliced, filteredAll.length, page, limit);
+      }
+
       const [paged, comprasMap, preparadoSet] = await Promise.all([
         Insumo.findAndCountAll({
           ...queryOptions,
@@ -359,7 +374,11 @@ class InsumoService {
       this.getPreparadoSet()
     ]);
 
-    return insumos.map(i => formatInsumo(i, { comprasMap, preparadoSet }));
+    const formatted = insumos.map(i => formatInsumo(i, { comprasMap, preparadoSet }));
+    if (requestedTipoItem) {
+      return formatted.filter(item => item.tipoItem === requestedTipoItem);
+    }
+    return formatted;
   }
 
   static async getDeleted() {

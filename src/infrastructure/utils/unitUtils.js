@@ -143,7 +143,7 @@ function convertUnits(amount, fromUnit, toUnit, insumoOrPackageSize = null, opts
 }
 
 /**
- * Clasifica si un nombre corresponde a bebida embotellada comercial (para saneamiento/backfill idempotente).
+ * Clasifica si un nombre corresponde a bebida embotellada comercial (para saneamiento/backfill y clasificación en tiempo real).
  */
 function isCommercialBottledDrinkName(rawName) {
   const s = String(rawName || '')
@@ -152,15 +152,36 @@ function isCommercialBottledDrinkName(rawName) {
     .replace(/[\u0300-\u036f]/g, '')
     .trim();
   if (!s) return false;
-  // Excluir ingredientes de cocina (ej. "Salsa BBQ", "Pan de papa", "Aguacate")
-  if (/\b(aguacate|salsa|queso|carne|pollo|pan|papa|tocineta|salchicha|cebolla|tomate|lechuga|jalapeno|chili|guacamole|suero|mayonesa|mostaza|zanahoria)\b/.test(s)) {
+  // Excluir ingredientes de cocina y bebidas artesanales preparadas en cocina
+  if (/\b(aguacate|salsa|queso|carne|pollo|pan|papa|tocineta|salchicha|cebolla|tomate|lechuga|jalapeno|chili|guacamole|suero|mayonesa|mostaza|zanahoria|harina|aceite|mantequilla|azucar|sal\b|batido|smoothie|malteada|limonada|frappe|shake|coctel|artesanal)\b/.test(s)) {
     return false;
   }
-  return /\b(gaseosa|coca[\s-]?cola|pepsi|postobon|manzana\s+postobon|colombiana|sprite|quatro|cuatro\s+toronja|agua\s+cristal|agua\s+sin\s+gas|agua\s+con\s+gas|agua\s+\d+ml|uva\s+postobon|naranja\s+postobon|hit\b|cerveza|pony\s+malta|bretana|soda)\b/.test(s);
+  return /\b(gaseosa|coca[\s-]?cola|pepsi|postobon|manzana\s+postobon|colombiana|sprite|quatro|cuatro\s+toronja|gaseosa\s+cuatro|agua\s+cristal|agua\s+sin\s+gas|agua\s+con\s+gas|agua\s+\d+\s*ml|agua\s+botella|uva\s+postobon|naranja\s+postobon|jugo\s+hit|hit\b|cerveza|pony\s+malta|bretana|soda|7up|fanta|kola\s+roman|premio|mr\s*tea|fuze\s*tea|hatsu)\b/.test(s);
+}
+
+/**
+ * Determina si una categoría corresponde a productos de reventa (ej. Bebidas Embotelladas).
+ */
+function isResaleCategoryName(rawCategory) {
+  const s = String(rawCategory || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  if (!s) return false;
+  return (
+    s === 'bebidas' ||
+    s.includes('bebidas embotelladas') ||
+    s.includes('bebida embotellada') ||
+    s.includes('bebidas comerciales') ||
+    s.includes('gaseosa') ||
+    s.includes('reventa')
+  );
 }
 
 /**
  * Determina el tipo de ítem de inventario de forma estandarizada.
+ * Funciona tanto con filas migradas (esProducto=1) como con registros históricos sin migrar aún.
  */
 function resolveInventoryItemType(insumoLike) {
   if (!insumoLike) return 'INSUMO_COCINA';
@@ -169,6 +190,13 @@ function resolveInventoryItemType(insumoLike) {
     insumoLike.esProducto === true ||
     String(insumoLike.tipoItem || '').toUpperCase() === 'PRODUCTO_REVENTA'
   ) {
+    return 'PRODUCTO_REVENTA';
+  }
+  const catName =
+    typeof insumoLike.categoria === 'object' && insumoLike.categoria
+      ? insumoLike.categoria.nombre
+      : (insumoLike.categoriaNombre || insumoLike.categoria || '');
+  if (isCommercialBottledDrinkName(insumoLike.nombre) || isResaleCategoryName(catName)) {
     return 'PRODUCTO_REVENTA';
   }
   return 'INSUMO_COCINA';
@@ -184,5 +212,6 @@ module.exports = {
   parsePackageSize,
   convertUnits,
   isCommercialBottledDrinkName,
+  isResaleCategoryName,
   resolveInventoryItemType
 };
