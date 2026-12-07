@@ -1,7 +1,9 @@
-const { Devolucion, Venta, DetalleVentaProducto, Variante, Product, Cliente, User, sequelize } = require('../../persistence/models');
+const { Devolucion, Venta, DetalleVentaProducto, DetalleVentaAdicion, Adicion, Insumo, LoteInsumo, Variante, Product, Cliente, User, sequelize } = require('../../persistence/models');
 const TrazabilidadService = require('./trazabilidadService');
 const { ensureDevolucionSchema, ensureValidationPendingDevolucionOnce } = require('../../infrastructure/utils/dbUtils');
 const { invalidateNamespaces } = require('../../infrastructure/utils/apiCache');
+const { computeInsumoStockBreakdown } = require('../../infrastructure/utils/stockFefoUtils');
+const { getColombiaDateISO } = require('../../infrastructure/utils/colombiaDateUtils');
 
 let _devolucionSchemaPromise = null;
 function ensureDevolucionSchemaReady() {
@@ -20,7 +22,9 @@ const POLICIES = {
   MAX_HORAS: 48,
   MOTIVOS: [
     'Comida en mal estado',
-    'Pedido incorrecto'
+    'Pedido incorrecto',
+    'Producto faltante o incompleto',
+    'Calidad o temperatura inadecuada'
   ],
   RESOLUCIONES: [
     'Cambio de producto',
@@ -305,13 +309,16 @@ function validateAndNormalizeDatosReembolso(rawDatos, resolucionNorm, currentUse
   }
 
   const esBilletera = /nequi|daviplata/i.test(bancoFinal);
+  const esReversionPasarela = /wompi|tarjeta|reversi/i.test(bancoFinal);
   const tipoCuentaRaw = String(datos.tipoCuenta || '').trim();
   const tipoCuenta = esEfectivoPos
     ? 'Caja / POS'
-    : (esBilletera ? 'Billetera Digital / Celular' : (tipoCuentaRaw || 'Ahorros'));
+    : (esReversionPasarela
+      ? 'Reversión al medio original'
+      : (esBilletera ? 'Billetera Digital / Celular' : (tipoCuentaRaw || 'Ahorros')));
 
   const numeroCuentaClean = String(datos.numeroCuenta || '').replace(/[\s-]+/g, '').trim();
-  if (!esEfectivoPos) {
+  if (!esEfectivoPos && !esReversionPasarela) {
     if (!numeroCuentaClean) {
       throw new Error('Debes ingresar el número de cuenta bancaria o número de celular para realizar el reembolso.');
     }
@@ -337,11 +344,223 @@ function validateAndNormalizeDatosReembolso(rawDatos, resolucionNorm, currentUse
   return {
     banco: bancoFinal,
     tipoCuenta,
-    numeroCuenta: esEfectivoPos ? 'Efectivo en Caja' : numeroCuentaClean,
+    numeroCuenta: esEfectivoPos
+      ? 'Efectivo en Caja'
+      : (esReversionPasarela ? (numeroCuentaClean || 'Reversión a medio original') : numeroCuentaClean),
     titularNombre,
     titularTipoDocumento,
     titularDocumento,
     observacionesCuenta: String(datos.observacionesCuenta || '').trim()
+  };
+}
+
+function buildAlreadyReturnedQtyMap(devolucionesPrevias = []) {
+  const byDetalle = new Map();
+  const byVariante = new Map();
+  let hasUnitemizedFullReturn = false;
+  const activas = (Array.isArray(devolucionesPrevias) ? devolucionesPrevias : []).filter((d) => {
+    const st = String(d?.estado || '').toUpperCase().trim();
+    return st === 'PENDIENTE' || st === 'APROBADA' || st === 'COMPLETADA';
+  });
+
+  for (const dev of activas) {
+    const items = parseJsonSafe(dev.productosDevueltos, []);
+    if (!Array.isArray(items) || items.length === 0) {
+      hasUnitemizedFullReturn = true;
+      continue;
+    }
+    for (const it of items) {
+      const cant = Math.max(0, Math.floor(Number(it?.cantidad || 0)));
+      if (cant <= 0) continue;
+      if (it.idDetalleVenta) {
+        const k = Number(it.idDetalleVenta);
+        byDetalle.set(k, (byDetalle.get(k) || 0) + cant);
+      } else if (it.idVariante !== undefined && it.idVariante !== null) {
+        const k = Number(it.idVariante);
+        byVariante.set(k, (byVariante.get(k) || 0) + cant);
+      }
+    }
+  }
+
+  return { activas, byDetalle, byVariante, hasUnitemizedFullReturn };
+}
+
+function computeDetalleAdicionesSummary(det, obsMatch = null) {
+  const cantOrig = Math.max(1, Number(det?.cantidad || 1));
+  const rawDbAdiciones = Array.isArray(det?.adiciones) ? det.adiciones : [];
+  if (rawDbAdiciones.length > 0) {
+    const list = rawDbAdiciones.map((a) => {
+      const cant = Math.max(1, Number(a.cantidad || 1));
+      const precio = Math.max(0, Number(a.precio ?? a.adicion?.precioAdicion ?? 0));
+      const sub = Math.max(0, Number(a.subtotal || (precio * cant)));
+      return {
+        idAdicion: a.idAdicion || a.adicion?.idAdicion || a.adicion?.idInsumo || null,
+        nombre: a.adicion?.nombre || a.nombre || 'Adición',
+        cantidad: cant,
+        precio,
+        subtotal: sub
+      };
+    });
+    const totalLinea = list.reduce((s, a) => s + a.subtotal, 0);
+    return {
+      list,
+      totalLinea,
+      unitarioPorPlato: totalLinea / cantOrig
+    };
+  }
+
+  const rawObsAdiciones = Array.isArray(obsMatch?.adiciones) ? obsMatch.adiciones : [];
+  if (rawObsAdiciones.length > 0) {
+    const list = rawObsAdiciones.map((a) => {
+      const cant = Math.max(1, Number(a.cantidad || 1));
+      const precio = Math.max(0, Number(a.precio ?? a.precioAdicion ?? 0));
+      const sub = Math.max(0, Number(a.subtotal || (precio * cant)));
+      return {
+        idAdicion: a.idAdicion || a.idInsumo || a.id || null,
+        nombre: a.nombre || 'Adición',
+        cantidad: cant,
+        precio,
+        subtotal: sub
+      };
+    });
+    // obsMatch.adiciones suele estar por plato o total; si subtotal ya existe, respetarlo con cautela
+    const totalPerUnit = list.reduce((s, a) => s + (a.precio * a.cantidad), 0);
+    return {
+      list,
+      totalLinea: totalPerUnit * cantOrig,
+      unitarioPorPlato: totalPerUnit
+    };
+  }
+
+  return { list: [], totalLinea: 0, unitarioPorPlato: 0 };
+}
+
+async function validateAndBuildProductosReemplazo(rawReemplazos) {
+  const parsed = typeof rawReemplazos === 'string'
+    ? parseJsonSafe(rawReemplazos, [])
+    : (Array.isArray(rawReemplazos) ? rawReemplazos : []);
+  if (!Array.isArray(parsed) || parsed.length === 0) return [];
+
+  const todayCol = getColombiaDateISO();
+  const normalized = [];
+
+  for (const rawItem of parsed) {
+    const cant = Math.floor(Number(rawItem?.cantidad || 0));
+    if (!Number.isFinite(cant) || cant <= 0) {
+      throw new Error(`La cantidad del producto de reemplazo "${rawItem?.nombre || ''}" debe ser mayor a 0.`);
+    }
+
+    let variante = null;
+    let producto = null;
+
+    if (rawItem.idVariante) {
+      variante = await Variante.findByPk(rawItem.idVariante, {
+        include: [{ model: Product, as: 'producto' }]
+      });
+      producto = variante?.producto || null;
+    }
+    if (!producto && rawItem.idProducto) {
+      producto = await Product.findByPk(rawItem.idProducto, {
+        include: [{ model: Variante, as: 'variantes' }]
+      });
+      if (producto && !variante) {
+        const activeVars = (producto.variantes || []).filter((v) => Number(v.estado ?? 1) !== 0);
+        variante = activeVars[0] || (producto.variantes || [])[0] || null;
+      }
+    }
+
+    if (!producto || Number(producto.eliminado || 0) === 1 || Number(producto.estado ?? 1) === 0) {
+      throw new Error(`El producto de reemplazo "${rawItem?.nombre || rawItem?.idProducto || ''}" no está disponible o fue inactivado.`);
+    }
+    if (variante && Number(variante.estado ?? 1) === 0) {
+      throw new Error(`La variante "${variante.nombre}" del producto de reemplazo no está disponible.`);
+    }
+
+    const precioBaseUnitario = Math.max(0, Number(variante?.precio ?? producto.precio ?? 0));
+    const rawAdiciones = Array.isArray(rawItem.adiciones) ? rawItem.adiciones : [];
+    const adicionesValidadas = [];
+    let adicionesUnitario = 0;
+
+    for (const rawAd of rawAdiciones) {
+      const idAd = Number(rawAd?.idAdicion || rawAd?.idInsumo || rawAd?.id || 0);
+      const cantAd = Math.floor(Number(rawAd?.cantidad || 1));
+      if (!idAd || cantAd <= 0) continue;
+
+      const insumoAd = await Insumo.findByPk(idAd);
+      if (!insumoAd || Number(insumoAd.eliminado || 0) === 1 || Number(insumoAd.estado ?? 1) === 0 || Number(insumoAd.esAdicion || 0) !== 1) {
+        throw new Error(`La adición "${rawAd?.nombre || `#${idAd}`}" no está disponible para el producto de reemplazo.`);
+      }
+
+      if (LoteInsumo && typeof LoteInsumo.findAll === 'function') {
+        const lotesAd = await LoteInsumo.findAll({ where: { idInsumo: idAd } }).catch(() => []);
+        const bdAd = computeInsumoStockBreakdown(insumoAd, lotesAd, todayCol);
+        if (bdAd.isInactive || (bdAd.controlarStock && bdAd.stockVigente <= 0)) {
+          throw new Error(`La adición "${insumoAd.nombre}" se encuentra agotada o con lotes vencidos y no puede agregarse al reemplazo.`);
+        }
+      }
+
+      const precioAd = Math.max(0, Number(insumoAd.precioAdicion || 0));
+      adicionesUnitario += precioAd * cantAd;
+      adicionesValidadas.push({
+        idAdicion: idAd,
+        idInsumo: idAd,
+        nombre: insumoAd.nombre,
+        cantidad: cantAd,
+        precio: precioAd
+      });
+    }
+
+    const ingredientesRemovidos = Array.isArray(rawItem.ingredientesRemovidos)
+      ? rawItem.ingredientesRemovidos.map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+    const observaciones = String(rawItem.observaciones || rawItem.notas || '').trim() || null;
+    const varianteNombre = variante?.nombre && variante.nombre !== 'Normal' && variante.nombre !== 'Estándar'
+      ? variante.nombre
+      : null;
+    const nombreDisplay = varianteNombre ? `${producto.nombre} (${varianteNombre})` : producto.nombre;
+    const precioUnitario = Math.round((precioBaseUnitario + adicionesUnitario) * 100) / 100;
+    const subtotal = Math.round(precioUnitario * cant * 100) / 100;
+
+    normalized.push({
+      idProducto: producto.idProducto,
+      idVariante: variante?.idVariante || null,
+      nombre: nombreDisplay,
+      productoNombre: producto.nombre,
+      varianteNombre,
+      cantidad: cant,
+      precioBaseUnitario,
+      precioAdicionesUnitario: Math.round(adicionesUnitario * 100) / 100,
+      precioUnitario,
+      subtotal,
+      adiciones: adicionesValidadas,
+      ingredientesRemovidos,
+      observaciones,
+      imagen: variante?.imagen || producto.imagen || null
+    });
+  }
+
+  return normalized;
+}
+
+function computeAjusteValor(valorProductosDevueltos, productosReemplazo = []) {
+  const devVal = Math.max(0, Math.round(Number(valorProductosDevueltos || 0)));
+  const reempVal = Math.max(
+    0,
+    Math.round(
+      (Array.isArray(productosReemplazo) ? productosReemplazo : []).reduce(
+        (sum, r) => sum + Math.max(0, Number(r?.subtotal || 0)),
+        0
+      )
+    )
+  );
+  const diff = reempVal - devVal;
+  return {
+    valorProductosDevueltos: devVal,
+    valorProductosReemplazo: reempVal,
+    diferenciaValor: diff,
+    tipoAjuste: diff < 0 ? 'SALDO_A_FAVOR_CLIENTE' : diff > 0 ? 'EXCEDENTE_CLIENTE' : 'SIN_DIFERENCIA',
+    montoReembolsoPorDiferencia: diff < 0 ? Math.abs(diff) : 0,
+    montoExcedenteCliente: diff > 0 ? diff : 0
   };
 }
 
@@ -355,6 +574,8 @@ function formatDevolucionRow(rawRow) {
     plain.venta.cliente = formatCliente(plain.venta.cliente);
   }
   plain.productosDevueltos = parseJsonSafe(plain.productosDevueltos, []);
+  plain.productosReemplazo = parseJsonSafe(plain.productosReemplazo, []);
+  plain.ajusteValor = parseJsonSafe(plain.ajusteValor, null);
   plain.datosReembolso = parseJsonSafe(plain.datosReembolso, null);
   plain.estadoReembolso = plain.estadoReembolso || (isDineroResolution(plain.tipoResolucion) ? 'PENDIENTE' : null);
   plain.referenciaReembolso = plain.referenciaReembolso || null;
@@ -562,13 +783,19 @@ class DevolucionService {
               model: Variante,
               as: 'variante',
               include: [{ model: Product, as: 'producto', attributes: ['idProducto', 'nombre', 'precio', 'imagen'] }]
+            },
+            {
+              model: DetalleVentaAdicion,
+              as: 'adiciones',
+              include: [{ model: Adicion, as: 'adicion' }],
+              required: false
             }
           ]
         },
         {
           model: Devolucion,
           as: 'devoluciones',
-          attributes: ['idDevolucion', 'estado', 'motivo', 'fecha', 'valorDevuelto']
+          attributes: ['idDevolucion', 'estado', 'motivo', 'tipoResolucion', 'fecha', 'valorDevuelto', 'productosDevueltos', 'productosReemplazo', 'codigoVentaReemplazo']
         }
       ]
     });
@@ -601,23 +828,15 @@ class DevolucionService {
     const eligibilityBase = calculateSaleEligibility(venta);
     const plainVenta = venta.get({ plain: true });
     const devolucionesPrevias = Array.isArray(plainVenta.devoluciones) ? plainVenta.devoluciones : [];
-    const devActiva = devolucionesPrevias.find((d) => {
-      const st = String(d?.estado || '').toUpperCase().trim();
-      return st === 'PENDIENTE' || st === 'APROBADA' || st === 'COMPLETADA';
-    });
-    const eligibility = devActiva
-      ? {
-          ...eligibilityBase,
-          elegible: false,
-          tieneDevolucionActiva: true,
-          razon: `Esta venta ya cuenta con una devolución registrada (DEV-${String(devActiva.idDevolucion || 0).padStart(4, '0')} · ${devActiva.estado}).`
-        }
-      : eligibilityBase;
+    const { activas: devsActivas, byDetalle, byVariante, hasUnitemizedFullReturn } = buildAlreadyReturnedQtyMap(devolucionesPrevias);
+    const devActiva = devsActivas[0] || null;
     const obsVenta = parseJsonSafe(plainVenta.observaciones, {});
     const obsProductos = Array.isArray(obsVenta?.productos) ? obsVenta.productos : [];
+    const rawDetalles = Array.isArray(plainVenta.detalles) ? plainVenta.detalles : [];
 
-    // Extraer lista resumida de productos disponibles para devolución incluyendo sus especificaciones originales
-    const productos = (plainVenta.detalles || []).map(det => {
+    // Calcular base bruta incluyendo adiciones para prorrateo exacto de descuentos
+    let grossDetallesConAdiciones = 0;
+    const detallesEnriquecidos = rawDetalles.map((det) => {
       const rawProdName = det.variante?.producto?.nombre || '';
       const rawVarName = det.variante?.nombre || '';
       const isSystemZero = Number(det.idVariante) === 0 || rawProdName.startsWith('__SISTEMA') || rawVarName.startsWith('__SISTEMA');
@@ -633,22 +852,67 @@ class DevolucionService {
           (det.idVariante && Number(op.idVariante) === Number(det.idVariante)) ||
           String(op.nombre || '').trim().toLowerCase() === String(nombre || '').trim().toLowerCase()
       );
+      const adSummary = computeDetalleAdicionesSummary(det, obsMatch);
+      const cantOrig = Math.max(0, Number(det.cantidad || 0));
+      const precioUnit = Math.max(0, Number(det.precioUnitario || 0));
+      const subBase = Number(det.subtotal || 0) > 0 ? Number(det.subtotal) : (precioUnit * cantOrig);
+      const subConAdiciones = subBase + adSummary.totalLinea;
+      grossDetallesConAdiciones += subConAdiciones;
+
+      return { det, isSystemZero, nombreCompleto, obsMatch, adSummary, cantOrig, precioUnit, subBase, subConAdiciones };
+    });
+
+    const maxVentaTotal = Math.max(0, Number(venta.total || 0));
+    const grossBase = Math.max(grossDetallesConAdiciones, Number(venta.subtotal || 0));
+    const discountRatio = (grossBase > 0 && maxVentaTotal < grossBase) ? (maxVentaTotal / grossBase) : 1;
+
+    // Extraer lista de productos con saldo devolvible individual por línea
+    const productos = detallesEnriquecidos.map(({ det, isSystemZero, nombreCompleto, obsMatch, adSummary, cantOrig, precioUnit, subConAdiciones }) => {
       const detObsStr = det.observaciones && !String(det.observaciones).startsWith('{') ? String(det.observaciones).trim() : '';
+      const yaDevDet = byDetalle.get(Number(det.idDetalleVenta)) || 0;
+      const yaDevVar = yaDevDet === 0 && det.idVariante ? (byVariante.get(Number(det.idVariante)) || 0) : 0;
+      const cantidadYaDevuelta = hasUnitemizedFullReturn ? cantOrig : Math.min(cantOrig, yaDevDet + yaDevVar);
+      const cantidadDisponibleDevolver = Math.max(0, cantOrig - cantidadYaDevuelta);
+      const precioUnitConAdiciones = Math.round((precioUnit + adSummary.unitarioPorPlato) * 100) / 100;
+      const montoExactoPagadoUnidad = Math.round((precioUnitConAdiciones * discountRatio) * 100) / 100;
 
       return {
         idDetalleVenta: det.idDetalleVenta,
         idVariante: det.idVariante,
         idProducto: isSystemZero ? null : det.variante?.producto?.idProducto,
         nombre: nombreCompleto,
-        cantidadOriginal: det.cantidad,
-        precioUnitario: Number(det.precioUnitario || 0),
-        subtotal: Number(det.subtotal || 0),
+        cantidadOriginal: cantOrig,
+        cantidadYaDevuelta,
+        cantidadDisponibleDevolver,
+        precioUnitario: precioUnit,
+        precioAdicionesUnitario: Math.round(adSummary.unitarioPorPlato * 100) / 100,
+        precioUnitarioConAdiciones: precioUnitConAdiciones,
+        montoExactoPagadoUnidad,
+        subtotal: Math.round(subConAdiciones * 100) / 100,
         imagen: det.variante?.producto?.imagen || null,
         especificaciones: obsMatch?.observaciones || detObsStr || obsVenta?.especificaciones || null,
         ingredientesRemovidos: Array.isArray(obsMatch?.ingredientesRemovidos) ? obsMatch.ingredientesRemovidos : null,
-        adiciones: Array.isArray(obsMatch?.adiciones) ? obsMatch.adiciones : null
+        adiciones: adSummary.list.length > 0 ? adSummary.list : null
       };
     });
+
+    const tieneUnidadesDisponibles = productos.some((p) => p.cantidadDisponibleDevolver > 0);
+    const bloqueadaPorDevolucionPrevia = Boolean(devActiva) && (
+      productos.length === 0 || hasUnitemizedFullReturn || !tieneUnidadesDisponibles
+    );
+
+    const eligibility = bloqueadaPorDevolucionPrevia
+      ? {
+          ...eligibilityBase,
+          elegible: false,
+          tieneDevolucionActiva: true,
+          razon: `Esta venta ya cuenta con una devolución registrada (DEV-${String(devActiva.idDevolucion || 0).padStart(4, '0')} · ${devActiva.estado}) que cubre todos sus productos.`
+        }
+      : {
+          ...eligibilityBase,
+          tieneDevolucionActiva: false,
+          tieneDevolucionesPrevias: devsActivas.length > 0
+        };
 
     return {
       existe: true,
@@ -661,7 +925,8 @@ class DevolucionService {
       especificacionesPedido: obsVenta?.especificaciones || obsVenta?.nota || '',
       cliente: formatCliente(plainVenta.cliente),
       elegible: eligibility.elegible,
-      tieneDevolucionActiva: Boolean(devActiva),
+      tieneDevolucionActiva: bloqueadaPorDevolucionPrevia,
+      tieneDevolucionesPrevias: devsActivas.length > 0,
       politicaInfo: eligibility,
       productos,
       devolucionesPrevias
@@ -678,7 +943,8 @@ class DevolucionService {
       descripcion,
       evidencia,
       productosDevueltos,
-      valorDevuelto
+      productosReemplazo,
+      referenciaReembolso
     } = data;
 
     if (!idVenta) {
@@ -696,8 +962,20 @@ class DevolucionService {
               model: Variante,
               as: 'variante',
               include: [{ model: Product, as: 'producto' }]
+            },
+            {
+              model: DetalleVentaAdicion,
+              as: 'adiciones',
+              include: [{ model: Adicion, as: 'adicion' }],
+              required: false
             }
           ]
+        },
+        {
+          model: Devolucion,
+          as: 'devoluciones',
+          attributes: ['idDevolucion', 'estado', 'productosDevueltos', 'valorDevuelto'],
+          required: false
         }
       ]
     });
@@ -729,15 +1007,21 @@ class DevolucionService {
       throw new Error(`No es posible registrar la devolución: ${eligibility.razon}`);
     }
 
-    // Verificar si ya existe una solicitud de devolución activa o completada para esta venta
-    const devExistente = await Devolucion.findOne({
-      where: {
-        idVenta,
-        estado: { [Op.in]: ['PENDIENTE', 'APROBADA', 'COMPLETADA'] }
-      }
-    });
-    if (devExistente) {
-      throw new Error(`Ya existe una devolución registrada (${devExistente.estado}) para esta venta.`);
+    // Controlar devoluciones previas por producto individual (permite devolver ítems restantes, bloquea duplicados)
+    let devolucionesPreviasList = Array.isArray(venta.devoluciones) ? venta.devoluciones : null;
+    if (devolucionesPreviasList === null) {
+      const devExistente = await Devolucion.findOne({
+        where: {
+          idVenta,
+          estado: { [Op.in]: ['PENDIENTE', 'APROBADA', 'COMPLETADA'] }
+        }
+      });
+      devolucionesPreviasList = devExistente ? [devExistente] : [];
+    }
+    const { activas: devsActivasPrevias, byDetalle: prevByDetalle, byVariante: prevByVariante, hasUnitemizedFullReturn } =
+      buildAlreadyReturnedQtyMap(devolucionesPreviasList);
+    if (hasUnitemizedFullReturn && devsActivasPrevias.length > 0) {
+      throw new Error(`Ya existe una devolución registrada (${devsActivasPrevias[0].estado}) que cubre esta venta.`);
     }
 
     // Validación de motivos según política de la empresa
@@ -777,11 +1061,20 @@ class DevolucionService {
       throw new Error('Debe especificar al menos un producto y su cantidad a devolver.');
     }
 
-    // Seguridad (AUD-010): validar cada ítem estrictamente contra DetalleVentaProducto y calcular el monto SOLO desde BD
-    // Priorizar emparejamiento exacto por idDetalleVenta (para líneas separadas con misma variante) y evitar duplicados que excedan la cantidad comprada.
+    // Seguridad (AUD-010): validar cada ítem estrictamente contra DetalleVentaProducto + DetalleVentaAdicion y calcular el monto SOLO desde BD
+    const obsVenta = parseJsonSafe(venta.observaciones, {});
+    const obsProductos = Array.isArray(obsVenta?.productos) ? obsVenta.productos : [];
     let montoCalculado = 0;
     const detallesVenta = venta.detalles || [];
     const qtyAcumuladaPorDetalle = new Map();
+    const adicionesSummaryByDet = new Map();
+
+    for (const d of detallesVenta) {
+      const obsMatch = obsProductos.find(
+        (op) => (d.idVariante && Number(op.idVariante) === Number(d.idVariante))
+      );
+      adicionesSummaryByDet.set(Number(d.idDetalleVenta || d.idVariante || 0), computeDetalleAdicionesSummary(d, obsMatch));
+    }
 
     for (const item of productosParsed) {
       const cant = Math.floor(Number(item.cantidad || 0));
@@ -801,23 +1094,39 @@ class DevolucionService {
       }
 
       const detKey = Number(detVenta.idDetalleVenta || detVenta.idVariante || 0);
+      const yaDevPrev = (prevByDetalle.get(Number(detVenta.idDetalleVenta)) || 0)
+        || (detVenta.idVariante ? (prevByVariante.get(Number(detVenta.idVariante)) || 0) : 0);
+      const disponibleLinea = Math.max(0, Number(detVenta.cantidad) - yaDevPrev);
       const nuevaCantAcumulada = (qtyAcumuladaPorDetalle.get(detKey) || 0) + cant;
-      if (nuevaCantAcumulada > Number(detVenta.cantidad)) {
+      if (nuevaCantAcumulada > disponibleLinea) {
+        if (yaDevPrev > 0) {
+          throw new Error(`Solo quedan ${disponibleLinea} unidad(es) disponibles para devolver de este producto (${yaDevPrev} ya fueron solicitadas en otra devolución).`);
+        }
         throw new Error(`La cantidad total a devolver (${nuevaCantAcumulada}) excede la cantidad comprada (${detVenta.cantidad}) para el producto.`);
       }
       qtyAcumuladaPorDetalle.set(detKey, nuevaCantAcumulada);
 
+      const adSummary = adicionesSummaryByDet.get(detKey) || { list: [], unitarioPorPlato: 0 };
       const precioUnit = Math.max(0, Number(detVenta.precioUnitario || 0));
+      const precioUnitConAdiciones = Math.round((precioUnit + adSummary.unitarioPorPlato) * 100) / 100;
       item.cantidad = cant;
       item.idVariante = detVenta.idVariante;
       item.idDetalleVenta = detVenta.idDetalleVenta;
       item.precioUnitario = precioUnit;
-      item.subtotal = Number((cant * precioUnit).toFixed(2));
-      if (item.productoEntregado !== undefined) {
-        item.productoEntregado = String(item.productoEntregado || '').trim() || null;
-      }
-      if (item.especificacionesReemplazo !== undefined) {
-        item.especificacionesReemplazo = String(item.especificacionesReemplazo || '').trim() || null;
+      item.precioAdicionesUnitario = Math.round(adSummary.unitarioPorPlato * 100) / 100;
+      item.adiciones = adSummary.list.length > 0 ? adSummary.list : (Array.isArray(item.adiciones) ? item.adiciones : null);
+      item.subtotal = Number((cant * precioUnitConAdiciones).toFixed(2));
+      if (!isCambioProductoResolution(resolucionNorm)) {
+        // En solo reembolso de dinero, nunca guardar campos de reposición
+        item.productoEntregado = null;
+        item.especificacionesReemplazo = null;
+      } else {
+        if (item.productoEntregado !== undefined) {
+          item.productoEntregado = String(item.productoEntregado || '').trim() || null;
+        }
+        if (item.especificacionesReemplazo !== undefined) {
+          item.especificacionesReemplazo = String(item.especificacionesReemplazo || '').trim() || null;
+        }
       }
       if (item.productoPedido === undefined) {
         item.productoPedido = item.nombre || null;
@@ -827,8 +1136,11 @@ class DevolucionService {
 
     const maxVentaTotal = Math.max(0, Number(venta.total || 0));
     const grossDetallesTotal = detallesVenta.reduce((sum, d) => {
+      const detKey = Number(d.idDetalleVenta || d.idVariante || 0);
+      const adSum = adicionesSummaryByDet.get(detKey) || { totalLinea: 0 };
       const sub = Number(d.subtotal || 0);
-      return sum + (sub > 0 ? sub : Math.max(0, Number(d.precioUnitario || 0)) * Math.max(0, Number(d.cantidad || 0)));
+      const base = sub > 0 ? sub : Math.max(0, Number(d.precioUnitario || 0)) * Math.max(0, Number(d.cantidad || 0));
+      return sum + base + adSum.totalLinea;
     }, 0);
     const grossBase = Math.max(grossDetallesTotal, Number(venta.subtotal || 0));
     // Si la venta tuvo descuento (ej. fidelidad VIP o evento), prorratear proporcionalmente
@@ -836,12 +1148,41 @@ class DevolucionService {
     const montoEfectivoPagado = (grossBase > 0 && maxVentaTotal < grossBase)
       ? Math.round((montoCalculado * (maxVentaTotal / grossBase)) * 100) / 100
       : Math.round(montoCalculado * 100) / 100;
-    const finalValorDevuelto = isDineroResolution(resolucionNorm)
-      ? Math.min(maxVentaTotal, Math.max(0, Math.round(montoEfectivoPagado)))
-      : 0;
+
+    // Validar productos de reemplazo estructurados (solo cuando hay cambio de producto)
+    const esCambioRes = isCambioProductoResolution(resolucionNorm);
+    const esDineroRes = isDineroResolution(resolucionNorm);
+    const reemplazosNormalizados = esCambioRes
+      ? await validateAndBuildProductosReemplazo(productosReemplazo)
+      : [];
+    const ajusteValorObj = esCambioRes && reemplazosNormalizados.length > 0
+      ? computeAjusteValor(montoEfectivoPagado, reemplazosNormalizados)
+      : null;
+
+    let finalValorDevuelto = 0;
+    if (esDineroRes) {
+      if (esCambioRes && reemplazosNormalizados.length > 0) {
+        // En "Cambio de producto y devolución de dinero" con reemplazos elegidos:
+        // se reembolsa exactamente la diferencia a favor del cliente (lo devuelto menos lo elegido a cambio).
+        const diffRefund = Math.max(0, Math.round(montoEfectivoPagado - ajusteValorObj.valorProductosReemplazo));
+        if (diffRefund <= 0) {
+          const err = new Error(
+            `El valor de los productos de reemplazo ($${ajusteValorObj.valorProductosReemplazo.toLocaleString('es-CO')}) iguala o supera el valor pagado de los productos devueltos ($${Math.round(montoEfectivoPagado).toLocaleString('es-CO')}). Selecciona "Cambio de producto" si no corresponde reembolso de dinero.`
+          );
+          err.statusCode = 400;
+          throw err;
+        }
+        finalValorDevuelto = Math.min(maxVentaTotal, diffRefund);
+      } else {
+        finalValorDevuelto = Math.min(maxVentaTotal, Math.max(0, Math.round(montoEfectivoPagado)));
+      }
+    }
 
     const datosReembolsoObj = validateAndNormalizeDatosReembolso(data.datosReembolso, resolucionNorm, currentUser);
-    const estadoReembolsoInicial = isDineroResolution(resolucionNorm) ? 'PENDIENTE' : null;
+    const estadoReembolsoInicial = esDineroRes ? 'PENDIENTE' : null;
+    const refInicial = esDineroRes && isStaffDev && referenciaReembolso
+      ? String(referenciaReembolso).trim() || null
+      : null;
 
     const nuevaDevolucion = await Devolucion.create({
       idVenta,
@@ -849,9 +1190,12 @@ class DevolucionService {
       motivo: motivoNorm,
       tipoResolucion: resolucionNorm,
       productosDevueltos: JSON.stringify(productosParsed),
+      productosReemplazo: reemplazosNormalizados.length > 0 ? JSON.stringify(reemplazosNormalizados) : null,
       valorDevuelto: finalValorDevuelto,
+      ajusteValor: ajusteValorObj ? JSON.stringify(ajusteValorObj) : null,
       datosReembolso: datosReembolsoObj ? JSON.stringify(datosReembolsoObj) : null,
       estadoReembolso: estadoReembolsoInicial,
+      referenciaReembolso: refInicial,
       descripcion: descripcion || null,
       evidencia: evidencia || null,
       fecha: new Date(),
@@ -928,6 +1272,8 @@ class DevolucionService {
     const origObs = parseJsonSafe(plainVenta.observaciones, {});
     const obsProductos = Array.isArray(origObs?.productos) ? origObs.productos : [];
     const devProductos = parseJsonSafe(devolucion.productosDevueltos, []);
+    const customReemplazos = parseJsonSafe(devolucion.productosReemplazo, []);
+    const ajusteValor = parseJsonSafe(devolucion.ajusteValor, null);
 
     const codigoDev = `DEV-${String(devolucion.idDevolucion).padStart(4, '0')}`;
     const codigoVen = origObs?.codigoPedido || origObs?.numeroVenta || `VEN-${String(ventaOriginal.idVenta).padStart(4, '0')}`;
@@ -942,61 +1288,117 @@ class DevolucionService {
           cantidad: Number(d.cantidad) || 1
         }));
 
-    const detallesReemplazo = sourceItems.map((item) => {
-      const detOrig = (item.idDetalleVenta
-        ? (plainVenta.detalles || []).find((d) => Number(d.idDetalleVenta) === Number(item.idDetalleVenta))
-        : null)
-        || (item.idVariante
-          ? (plainVenta.detalles || []).find((d) => Number(d.idVariante) === Number(item.idVariante))
-          : null)
-        || (item.idProducto
-          ? (plainVenta.detalles || []).find((d) => Number(d.variante?.idProducto) === Number(item.idProducto))
-          : null);
-      const obsMatch = obsProductos.find(
-        (p) =>
-          (item.idVariante && Number(p.idVariante) === Number(item.idVariante)) ||
-          String(p.nombre || '').trim().toLowerCase() === String(item.nombre || '').trim().toLowerCase()
-      );
+    const hasCustomReemplazos = Array.isArray(customReemplazos) && customReemplazos.length > 0;
+    const detallesReemplazo = hasCustomReemplazos
+      ? customReemplazos.map((rep) => {
+          const adicionesRep = Array.isArray(rep.adiciones)
+            ? rep.adiciones.map((a) => ({
+                idAdicion: a.idAdicion || a.idInsumo || a.id,
+                nombre: a.nombre || 'Adición',
+                precio: 0,
+                cantidad: Math.max(1, Number(a.cantidad) || 1)
+              }))
+            : [];
+          const notasRep = [];
+          if (rep.observaciones) notasRep.push(`Esp.: ${rep.observaciones}`);
+          if (Array.isArray(rep.ingredientesRemovidos) && rep.ingredientesRemovidos.length > 0) {
+            notasRep.push(`Sin: ${rep.ingredientesRemovidos.join(', ')}`);
+          }
+          return {
+            idVariante: rep.idVariante || null,
+            idProducto: rep.idProducto || null,
+            nombre: rep.nombre || rep.productoNombre || 'Producto de reemplazo',
+            cantidad: Math.max(1, Number(rep.cantidad) || 1),
+            precioUnitario: 0,
+            subtotal: 0,
+            observacion: `Reposición por devolución ${codigoDev} (Orig. ${codigoVen})${notasRep.length > 0 ? ` · ${notasRep.join(' · ')}` : ''}`,
+            ingredientesRemovidos: Array.isArray(rep.ingredientesRemovidos) ? rep.ingredientesRemovidos : [],
+            adiciones: adicionesRep
+          };
+        })
+      : sourceItems.map((item) => {
+          const detOrig = (item.idDetalleVenta
+            ? (plainVenta.detalles || []).find((d) => Number(d.idDetalleVenta) === Number(item.idDetalleVenta))
+            : null)
+            || (item.idVariante
+              ? (plainVenta.detalles || []).find((d) => Number(d.idVariante) === Number(item.idVariante))
+              : null)
+            || (item.idProducto
+              ? (plainVenta.detalles || []).find((d) => Number(d.variante?.idProducto) === Number(item.idProducto))
+              : null);
+          const obsMatch = obsProductos.find(
+            (p) =>
+              (item.idVariante && Number(p.idVariante) === Number(item.idVariante)) ||
+              String(p.nombre || '').trim().toLowerCase() === String(item.nombre || '').trim().toLowerCase()
+          );
 
-      let adiciones = [];
-      if (Array.isArray(obsMatch?.adiciones) && obsMatch.adiciones.length > 0) {
-        adiciones = obsMatch.adiciones;
-      } else if (Array.isArray(detOrig?.adiciones) && detOrig.adiciones.length > 0) {
-        adiciones = detOrig.adiciones.map((a) => ({
-          idAdicion: a.idAdicion || a.adicion?.idAdicion,
-          nombre: a.adicion?.nombre || a.nombre || 'Adición',
-          precio: 0,
-          cantidad: Number(a.cantidad) || 1
+          let adiciones = [];
+          if (Array.isArray(obsMatch?.adiciones) && obsMatch.adiciones.length > 0) {
+            adiciones = obsMatch.adiciones;
+          } else if (Array.isArray(detOrig?.adiciones) && detOrig.adiciones.length > 0) {
+            adiciones = detOrig.adiciones.map((a) => ({
+              idAdicion: a.idAdicion || a.adicion?.idAdicion,
+              nombre: a.adicion?.nombre || a.nombre || 'Adición',
+              precio: 0,
+              cantidad: Number(a.cantidad) || 1
+            }));
+          }
+
+          const obsNotas = [];
+          if (item.productoEntregado) {
+            obsNotas.push(`Entregado por error: ${item.productoEntregado}`);
+          }
+          if (item.especificacionesReemplazo) {
+            obsNotas.push(`Esp. reposición: ${item.especificacionesReemplazo}`);
+          } else if (item.especificaciones) {
+            obsNotas.push(`Esp. pedido: ${item.especificaciones}`);
+          } else if (obsMatch?.observaciones) {
+            obsNotas.push(obsMatch.observaciones);
+          }
+
+          return {
+            idVariante: item.idVariante || detOrig?.idVariante || obsMatch?.idVariante || null,
+            idProducto: item.idProducto || detOrig?.variante?.idProducto || detOrig?.variante?.producto?.idProducto || obsMatch?.idProducto || null,
+            nombre: item.productoPedido || item.nombre || detOrig?.variante?.producto?.nombre || obsMatch?.nombre || 'Producto',
+            cantidad: Math.max(1, Number(item.cantidad) || 1),
+            precioUnitario: 0,
+            subtotal: 0,
+            observacion: `Reposición por devolución ${codigoDev}${obsNotas.length > 0 ? ` (${obsNotas.join(' · ')})` : ''}`,
+            ingredientesRemovidos: Array.isArray(item.ingredientesRemovidos)
+              ? item.ingredientesRemovidos
+              : (Array.isArray(obsMatch?.ingredientesRemovidos) ? obsMatch.ingredientesRemovidos : []),
+            personalizaciones: (obsMatch?.personalizaciones && typeof obsMatch.personalizaciones === 'object') ? obsMatch.personalizaciones : undefined,
+            adiciones
+          };
+        });
+
+    const devueltosResumenList = sourceItems.map((it) => ({
+      idDetalleVenta: it.idDetalleVenta || null,
+      nombre: it.productoPedido || it.nombre || 'Producto',
+      cantidad: Math.max(1, Number(it.cantidad) || 1),
+      subtotal: Number(it.subtotal || 0)
+    }));
+    const reemplazoResumenList = hasCustomReemplazos
+      ? customReemplazos.map((r) => ({
+          idProducto: r.idProducto || null,
+          idVariante: r.idVariante || null,
+          nombre: r.nombre,
+          cantidad: r.cantidad,
+          adiciones: r.adiciones || [],
+          ingredientesRemovidos: r.ingredientesRemovidos || [],
+          observaciones: r.observaciones || null,
+          subtotal: Number(r.subtotal || 0)
+        }))
+      : detallesReemplazo.map((d) => ({
+          idProducto: d.idProducto || null,
+          idVariante: d.idVariante || null,
+          nombre: d.nombre,
+          cantidad: d.cantidad,
+          adiciones: d.adiciones || [],
+          ingredientesRemovidos: d.ingredientesRemovidos || [],
+          observaciones: d.observacion || null,
+          subtotal: 0
         }));
-      }
-
-      const obsNotas = [];
-      if (item.productoEntregado) {
-        obsNotas.push(`Entregado por error: ${item.productoEntregado}`);
-      }
-      if (item.especificacionesReemplazo) {
-        obsNotas.push(`Esp. reposición: ${item.especificacionesReemplazo}`);
-      } else if (item.especificaciones) {
-        obsNotas.push(`Esp. pedido: ${item.especificaciones}`);
-      } else if (obsMatch?.observaciones) {
-        obsNotas.push(obsMatch.observaciones);
-      }
-
-      return {
-        idVariante: item.idVariante || detOrig?.idVariante || obsMatch?.idVariante || null,
-        idProducto: item.idProducto || detOrig?.variante?.idProducto || detOrig?.variante?.producto?.idProducto || obsMatch?.idProducto || null,
-        nombre: item.productoPedido || item.nombre || detOrig?.variante?.producto?.nombre || obsMatch?.nombre || 'Producto',
-        cantidad: Math.max(1, Number(item.cantidad) || 1),
-        precioUnitario: 0,
-        subtotal: 0,
-        observacion: `Reposición por devolución ${codigoDev}${obsNotas.length > 0 ? ` (${obsNotas.join(' · ')})` : ''}`,
-        ingredientesRemovidos: Array.isArray(item.ingredientesRemovidos)
-          ? item.ingredientesRemovidos
-          : (Array.isArray(obsMatch?.ingredientesRemovidos) ? obsMatch.ingredientesRemovidos : []),
-        personalizaciones: (obsMatch?.personalizaciones && typeof obsMatch.personalizaciones === 'object') ? obsMatch.personalizaciones : undefined,
-        adiciones
-      };
-    });
 
     const resumenCambioItems = sourceItems
       .filter((it) => it.productoEntregado || it.especificacionesReemplazo)
@@ -1013,6 +1415,17 @@ class DevolucionService {
       `DEVOLUCIÓN ${codigoDev} (Pedido original ${codigoVen})`,
       `Cambio de alimento: ${devolucion.motivo}`
     ];
+    specParts.push(`Devuelto: ${devueltosResumenList.map((d) => `${d.cantidad}x ${d.nombre}`).join(', ')}`);
+    if (hasCustomReemplazos) {
+      specParts.push(`Reemplazo elegido: ${reemplazoResumenList.map((r) => `${r.cantidad}x ${r.nombre}`).join(', ')}`);
+    }
+    if (ajusteValor && ajusteValor.tipoAjuste !== 'SIN_DIFERENCIA') {
+      if (ajusteValor.tipoAjuste === 'SALDO_A_FAVOR_CLIENTE') {
+        specParts.push(`Ajuste: Saldo a favor cliente $${Number(ajusteValor.montoReembolsoPorDiferencia || 0).toLocaleString('es-CO')}`);
+      } else if (ajusteValor.tipoAjuste === 'EXCEDENTE_CLIENTE') {
+        specParts.push(`Ajuste: Excedente cliente $${Number(ajusteValor.montoExcedenteCliente || 0).toLocaleString('es-CO')}`);
+      }
+    }
     if (resumenCambioItems) {
       specParts.push(resumenCambioItems);
     }
@@ -1036,6 +1449,9 @@ class DevolucionService {
       codigoDevolucionAsociada: codigoDev,
       idVentaOriginal: ventaOriginal.idVenta,
       codigoVentaOriginal: codigoVen,
+      productosDevueltosResumen: devueltosResumenList,
+      productosReemplazoResumen: reemplazoResumenList,
+      ajusteValorDevolucion: ajusteValor || null,
       tipoVenta: deliveryCtx.tipoVenta,
       origen: deliveryCtx.origen,
       tipoEntrega: deliveryCtx.tipoEntrega,
@@ -1256,5 +1672,6 @@ class DevolucionService {
 DevolucionService.validateAndNormalizeDatosReembolso = validateAndNormalizeDatosReembolso;
 DevolucionService.extractVentaDeliveryContext = extractVentaDeliveryContext;
 DevolucionService.calculateSaleEligibility = calculateSaleEligibility;
+DevolucionService.computeAjusteValor = computeAjusteValor;
 
 module.exports = DevolucionService;

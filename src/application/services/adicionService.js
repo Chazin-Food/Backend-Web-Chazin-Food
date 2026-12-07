@@ -348,7 +348,12 @@ class AdicionService {
 
     invalidateNamespaces(['adiciones', 'insumos', 'insumos-preparados', 'productos']);
 
-    return formatAdicion(targetInsumo);
+    const lotesCreated = await LoteInsumo.findAll({
+      where: { idInsumo: targetInsumo.idInsumo, estado: { [Op.ne]: 'AGOTADO' } },
+      raw: true
+    }).catch(() => []);
+
+    return formatAdicion(targetInsumo, lotesCreated);
   }
 
   static async update(id, data) {
@@ -429,7 +434,12 @@ class AdicionService {
 
     invalidateNamespaces(['adiciones', 'insumos', 'insumos-preparados', 'productos']);
 
-    return formatAdicion(insumo);
+    const lotesUpdated = await LoteInsumo.findAll({
+      where: { idInsumo: insumo.idInsumo, estado: { [Op.ne]: 'AGOTADO' } },
+      raw: true
+    }).catch(() => []);
+
+    return formatAdicion(insumo, lotesUpdated);
   }
 
   static async softDelete(id) {

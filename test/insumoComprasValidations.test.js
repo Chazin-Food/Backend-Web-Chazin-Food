@@ -788,3 +788,263 @@ test('CompraService._validarReemplazosAntesDeAplicar bloquea si el insumo de ree
     Insumo.findByPk = origInsumoFindByPk;
   }
 });
+
+test('CompraService.cancelar ejecuta cambio inmediato (RECIBIDO + NO_APLICA) actualizando stock, lotes, inversión neta y bloqueando reembolso inválido', async () => {
+  const { Compra, Insumo, LoteInsumo } = models;
+  const origCompraFindByPk = Compra.findByPk;
+  const origInsumoFindByPk = Insumo.findByPk;
+  const origInsumoUpdate = Insumo.update;
+  const origLoteFindAll = LoteInsumo.findAll;
+  const origLoteUpdate = LoteInsumo.update;
+  const origLoteCreate = LoteInsumo.create;
+  const origTx = database.sequelize.transaction;
+  const origTzCreate = TrazabilidadService.create;
+  const origCompraGetById = CompraService.getById;
+
+  const hoyCol = getColombiaDateISO();
+  const platanos = { idInsumo: 301, nombre: 'platanos', unidadMedida: 'Kg', stock: 10, stockMaximo: 50, estado: 1, eliminado: 0 };
+  const zanahoria = { idInsumo: 302, nombre: 'Zanahoria Fresca', unidadMedida: 'Kg', stock: 4, stockMaximo: 25, estado: 1, eliminado: 0 };
+  const loteOrigen = { idLote: 801, idCompra: 921, idInsumo: 301, cantidadDisponible: 10, estado: 'ACTIVO' };
+  const compraMock = {
+    idCompra: 921,
+    numeroFactura: 'fac-0921',
+    total: 10000,
+    estado: 'RECIBIDA',
+    motivoCancelacion: null,
+    detallesCancelacion: null,
+    fechaCancelacion: null,
+    usuarioCancelacionId: null,
+    proveedor: { idProveedor: 2, nombre: 'Distribuidora Avícola San Jerónimo' },
+    detalles: [
+      { idInsumo: 301, cantidad: 10, precioUnitario: 1000, subtotal: 10000, iva: 0, incluyeIva: 0, porcentajeIva: 0, insumo: platanos }
+    ],
+    lotes: [loteOrigen],
+    async save() {
+      return this;
+    }
+  };
+
+  let commits = 0;
+  let rollbacks = 0;
+  const createdLotes = [];
+  const tzEvents = [];
+
+  try {
+    database.sequelize.transaction = async () => ({
+      LOCK: { UPDATE: 'UPDATE' },
+      finished: false,
+      async commit() { this.finished = true; commits += 1; },
+      async rollback() { this.finished = true; rollbacks += 1; }
+    });
+    TrazabilidadService.create = async (p) => { tzEvents.push(p); return {}; };
+    LoteInsumo.findAll = async () => [loteOrigen];
+    LoteInsumo.update = async (values) => {
+      Object.assign(loteOrigen, values);
+      return [1];
+    };
+    LoteInsumo.create = async (payload) => {
+      createdLotes.push(payload);
+      return payload;
+    };
+    Compra.findByPk = async () => compraMock;
+    Insumo.findByPk = async (id) => (Number(id) === 301 ? platanos : Number(id) === 302 ? zanahoria : null);
+    Insumo.update = async (values, opts) => {
+      const idIns = Number(opts?.where?.idInsumo);
+      if (idIns === 301 && values.stock !== undefined) platanos.stock = values.stock;
+      if (idIns === 302 && values.stock !== undefined) zanahoria.stock = values.stock;
+      return [1];
+    };
+    CompraService.getById = async () => ({
+      idCompra: compraMock.idCompra,
+      estado: compraMock.estado,
+      total: compraMock.total,
+      detallesCancelacion: JSON.parse(compraMock.detallesCancelacion)
+    });
+
+    const res = await CompraService.cancelar(921, {
+      motivo: 'Cambio de producto acordado',
+      usuarioId: 1,
+      tipoCompensacion: 'CAMBIO_PRODUCTO',
+      detallesCancelacion: {
+        tipoOperacion: 'CAMBIO_PRODUCTO',
+        fecha: hoyCol,
+        estadoMercancia: 'RECIBIDO',
+        estadoDinero: 'NO_APLICA',
+        montoReembolsado: 0,
+        items: [
+          {
+            idInsumo: 301,
+            nombre: 'platanos',
+            cantidadCancelada: 10,
+            tipoAccion: 'CAMBIO',
+            tipoCompensacion: 'CAMBIO_PRODUCTO',
+            insumoReemplazoId: 302,
+            cantidadReemplazo: 10
+          }
+        ]
+      }
+    });
+
+    assert.equal(commits, 1);
+    assert.equal(rollbacks, 0);
+    assert.equal(res.estado, 'CANCELADA');
+    assert.equal(platanos.stock, 0);
+    assert.equal(loteOrigen.cantidadDisponible, 0);
+    assert.equal(loteOrigen.estado, 'AGOTADO');
+    assert.equal(zanahoria.stock, 14);
+    assert.equal(createdLotes.length, 1);
+    assert.equal(createdLotes[0].idInsumo, 302);
+    assert.equal(createdLotes[0].cantidad, 10);
+    assert.equal(res.stockMovimientos.salidas.length, 1);
+    assert.equal(res.stockMovimientos.entradas.length, 1);
+    assert.equal(tzEvents.length, 2);
+
+    // Coherencia contable: cambio de producto sin reembolso conserva inversión neta = 10000
+    assert.equal(
+      CompraService.calcularInversionNetaCompra(res.estado, res.total, res.detallesCancelacion),
+      10000
+    );
+    assert.equal(
+      CompraService.calcularInversionNetaCompra('CANCELADA', 10000, { estadoDinero: 'REEMBOLSADO', montoReembolsado: 10000 }),
+      0
+    );
+    assert.equal(
+      CompraService.calcularInversionNetaCompra('DEVUELTA_PARCIAL', 10000, { estadoDinero: 'REEMBOLSADO', montoReembolsado: 4000 }),
+      6000
+    );
+    assert.equal(
+      CompraService.calcularInversionNetaCompra('CANCELADA', 10000, null),
+      0
+    );
+
+    // No debe permitir marcar dinero recibido cuando estadoDinero es NO_APLICA
+    await assert.rejects(
+      () => CompraService.confirmarReembolsoDevolucion(921),
+      (err) => err.statusCode === 400 && /sin reembolso monetario/i.test(err.message)
+    );
+  } finally {
+    Compra.findByPk = origCompraFindByPk;
+    Insumo.findByPk = origInsumoFindByPk;
+    Insumo.update = origInsumoUpdate;
+    LoteInsumo.findAll = origLoteFindAll;
+    LoteInsumo.update = origLoteUpdate;
+    LoteInsumo.create = origLoteCreate;
+    database.sequelize.transaction = origTx;
+    TrazabilidadService.create = origTzCreate;
+    CompraService.getById = origCompraGetById;
+  }
+});
+
+test('CompraService.cancelar rechaza cantidades excesivas, reembolsos mayores al total, reemplazos inactivos y hace rollback si falla inventario', async () => {
+  const { Compra, Insumo, LoteInsumo } = models;
+  const origCompraFindByPk = Compra.findByPk;
+  const origInsumoFindByPk = Insumo.findByPk;
+  const origInsumoUpdate = Insumo.update;
+  const origLoteFindAll = LoteInsumo.findAll;
+  const origTx = database.sequelize.transaction;
+
+  const hoyCol = getColombiaDateISO();
+  let rollbacks = 0;
+
+  const makeCompraMock = () => ({
+    idCompra: 922,
+    numeroFactura: 'fac-0922',
+    total: 10000,
+    estado: 'RECIBIDA',
+    detallesCancelacion: null,
+    proveedor: { idProveedor: 1, nombre: 'Proveedor Test' },
+    detalles: [
+      { idInsumo: 301, cantidad: 5, precioUnitario: 2000, subtotal: 10000, iva: 0, insumo: { idInsumo: 301, nombre: 'Plátano' } }
+    ],
+    lotes: [],
+    async save() { return this; }
+  });
+
+  try {
+    database.sequelize.transaction = async () => ({
+      LOCK: { UPDATE: 'UPDATE' },
+      finished: false,
+      async commit() { this.finished = true; },
+      async rollback() { this.finished = true; rollbacks += 1; }
+    });
+    Compra.findByPk = async () => makeCompraMock();
+    LoteInsumo.findAll = async () => [];
+
+    // 1. Cantidad cancelada > comprada
+    await assert.rejects(
+      () => CompraService.cancelar(922, {
+        motivo: 'Exceso',
+        detallesCancelacion: {
+          fecha: hoyCol,
+          estadoMercancia: 'RECIBIDO',
+          estadoDinero: 'REEMBOLSADO',
+          items: [{ idInsumo: 301, cantidadCancelada: 9, tipoAccion: 'REEMBOLSO' }]
+        }
+      }),
+      (err) => err.statusCode === 400 && /supera la cantidad comprada/i.test(err.message)
+    );
+
+    // 2. Reembolso mayor al total de compra
+    await assert.rejects(
+      () => CompraService.cancelar(922, {
+        motivo: 'Reembolso inflado',
+        detallesCancelacion: {
+          fecha: hoyCol,
+          estadoMercancia: 'RECIBIDO',
+          estadoDinero: 'REEMBOLSADO',
+          montoReembolsado: 25000,
+          items: [{ idInsumo: 301, cantidadCancelada: 5, tipoAccion: 'REEMBOLSO' }]
+        }
+      }),
+      (err) => err.statusCode === 400 && /no puede superar el total/i.test(err.message)
+    );
+
+    // 3. Reemplazo inactivo
+    Insumo.findByPk = async (id) => (Number(id) === 399
+      ? { idInsumo: 399, nombre: 'Insumo Inactivo', estado: 0, eliminado: 0, stock: 0, stockMaximo: 50 }
+      : { idInsumo: 301, nombre: 'Plátano', estado: 1, eliminado: 0, stock: 5, stockMaximo: 50 });
+
+    await assert.rejects(
+      () => CompraService.cancelar(922, {
+        motivo: 'Cambio inválido',
+        detallesCancelacion: {
+          fecha: hoyCol,
+          estadoMercancia: 'RECIBIDO',
+          estadoDinero: 'NO_APLICA',
+          items: [{ idInsumo: 301, cantidadCancelada: 5, tipoAccion: 'CAMBIO', insumoReemplazoId: 399, cantidadReemplazo: 5 }]
+        }
+      }),
+      (err) => err.statusCode === 400 && /inactivo/i.test(err.message)
+    );
+
+    // 4. Error de BD al actualizar stock debe propagar y hacer rollback (no tragar el error)
+    Insumo.update = async () => { throw new Error('DB_WRITE_FAILED'); };
+    const rollbacksBeforeDbErr = rollbacks;
+    await assert.rejects(
+      () => CompraService.cancelar(922, {
+        motivo: 'Error stock',
+        detallesCancelacion: {
+          fecha: hoyCol,
+          estadoMercancia: 'RECIBIDO',
+          estadoDinero: 'REEMBOLSADO',
+          montoReembolsado: 10000,
+          items: [{ idInsumo: 301, cantidadCancelada: 5, tipoAccion: 'REEMBOLSO' }]
+        }
+      }),
+      /DB_WRITE_FAILED/
+    );
+    assert.ok(rollbacks > rollbacksBeforeDbErr);
+
+    // 5. Confirmar reembolso en compra sin devolución previa debe fallar con 400
+    await assert.rejects(
+      () => CompraService.confirmarReembolsoDevolucion(922),
+      (err) => err.statusCode === 400 && /no tiene una devolución/i.test(err.message)
+    );
+  } finally {
+    Compra.findByPk = origCompraFindByPk;
+    Insumo.findByPk = origInsumoFindByPk;
+    Insumo.update = origInsumoUpdate;
+    LoteInsumo.findAll = origLoteFindAll;
+    database.sequelize.transaction = origTx;
+  }
+});

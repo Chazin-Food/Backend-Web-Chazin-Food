@@ -1,6 +1,6 @@
 const { Sequelize, Op } = require('sequelize');
 const { FichaTecnica, DetalleFichaInsumo, DetalleInsumoPreparadoInsumo, Insumo, Product, Variante, InsumoPreparado } = require('../../persistence/models');
-const { resequenceTableIds } = require('../../infrastructure/utils/dbUtils');
+const { resequenceTableIds, ensureInsumoVentaProductoSchemaOnce } = require('../../infrastructure/utils/dbUtils');
 
 const VERSION_TAG_REGEX = /\n?<!--CHAZIN_FT_VERSIONS:([\s\S]*?)-->/;
 
@@ -178,18 +178,23 @@ class FichaTecnicaService {
         cantidad: Number(d.cantidad || 0),
         unidadMedida: d.unidadMedida || d.insumo?.unidadMedida || 'und',
         precioUnitario: Number(d.insumo?.precioUnitario || 0),
+        precioVenta: Number(d.insumo?.precioVenta || 0),
+        esProducto: d.insumo?.esProducto ? 1 : 0,
         insumo: d.insumo ? {
           idInsumo: d.insumo.idInsumo,
           nombre: d.insumo.nombre,
           unidadMedida: d.insumo.unidadMedida,
           tamanioPaquete: d.insumo.tamanioPaquete || null,
-          precioUnitario: Number(d.insumo.precioUnitario || 0)
+          precioUnitario: Number(d.insumo.precioUnitario || 0),
+          precioVenta: Number(d.insumo.precioVenta || 0),
+          esProducto: d.insumo.esProducto ? 1 : 0
         } : null
       }))
     };
   }
 
   static async getAll() {
+    await ensureInsumoVentaProductoSchemaOnce();
     const fichas = await FichaTecnica.findAll({
       where: { estado: 1 },
       include: [
@@ -197,7 +202,7 @@ class FichaTecnicaService {
           model: DetalleFichaInsumo,
           as: 'detalles',
           separate: true,
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'estado'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'estado'] }]
         },
         { model: Product, as: 'producto', attributes: ['idProducto', 'nombre', 'estado', 'eliminado', 'categoria'] },
         { model: Insumo, as: 'insumoInfo', attributes: ['idInsumo', 'nombre', 'estado'] },
@@ -225,13 +230,14 @@ class FichaTecnicaService {
   }
 
   static async getById(id) {
+    await ensureInsumoVentaProductoSchemaOnce();
     const f = await FichaTecnica.findOne({
       where: { idFichaTecnica: id, estado: 1 },
       include: [
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'tamanioPaquete'] }]
         },
         { model: Product, as: 'producto' },
         { model: Insumo, as: 'insumoInfo' },
@@ -245,6 +251,7 @@ class FichaTecnicaService {
   }
 
   static async getByProductoId(idProducto) {
+    await ensureInsumoVentaProductoSchemaOnce();
     const { Product } = require('../../persistence/models');
     const prod = await Product.findByPk(idProducto);
     if (prod) {
@@ -267,7 +274,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'tamanioPaquete'] }]
         },
         { model: Variante, as: 'variante' },
         { model: Product, as: 'producto', attributes: ['idProducto', 'nombre', 'estado', 'eliminado'] }
@@ -290,7 +297,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'tamanioPaquete'] }]
         },
         { model: Variante, as: 'variante' },
         { model: Product, as: 'producto', attributes: ['idProducto', 'nombre', 'estado'] }
@@ -307,7 +314,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'tamanioPaquete'] }]
         },
         { model: Variante, as: 'variante' },
         { model: InsumoPreparado, as: 'insumoPreparado', attributes: ['id', 'nombre', 'estado', 'eliminado', 'unidadMedida', 'descripcion'] },
@@ -446,7 +453,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'tamanioPaquete'] }]
         }
       ],
       order: [['idFichaTecnica', 'ASC']]
@@ -533,7 +540,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'tamanioPaquete'] }]
         }
       ]
     });
@@ -623,7 +630,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'tamanioPaquete'] }]
         }
       ],
       transaction: options.transaction
@@ -836,7 +843,7 @@ class FichaTecnicaService {
         {
           model: DetalleFichaInsumo,
           as: 'detalles',
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'tamanioPaquete'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'tamanioPaquete'] }]
         }
       ]
     });

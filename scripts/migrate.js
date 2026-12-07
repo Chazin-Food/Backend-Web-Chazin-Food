@@ -33,6 +33,7 @@ const {
   ensureZanahoriaInsumoReal,
   ensureValidationPendingDevolucionOnce,
   ensureInsumoPaqueteSchema,
+  ensureInsumoVentaProductoSchema,
   ensureChazinBrandProductNames,
   cleanupAutoSeededAguaSizeVariant,
   ensureUsuarioRolSchema
@@ -51,6 +52,7 @@ async function initializeDatabaseSchema() {
     await ensureVarianteInsumoSchema();
     await ensureVarianteEventoSchema();
     await ensureInsumoPaqueteSchema();
+    await ensureInsumoVentaProductoSchema();
     await ensureUsuarioDocumentoSchema();
     await ensureUsuarioRolSchema();
     await ensureFichaTecnicaTrashSchema();

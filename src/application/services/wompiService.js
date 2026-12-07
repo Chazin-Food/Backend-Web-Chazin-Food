@@ -165,6 +165,12 @@ class WompiService {
       if (idProducto) {
         const producto = productoMap.get(Number(idProducto)) || null;
         if (producto) {
+          if (Number(producto.estado) === 0 || Number(producto.eliminado || 0) === 1) {
+            const err = new Error(`El producto "${producto.nombre}" no está disponible o está agotado en este momento.`);
+            err.statusCode = 409;
+            err.code = 'INSUFFICIENT_STOCK';
+            throw err;
+          }
           prodBasePrice = Number(producto.precio || 0);
           precioBase = precioVariante !== null ? precioVariante : prodBasePrice;
         }
@@ -187,7 +193,24 @@ class WompiService {
           const adCant = typeof ad === 'object' ? Math.max(1, Math.floor(Number(ad.cantidad || 1))) : 1;
           if (!adId) continue;
           const insumoAd = insumoMap.get(Number(adId)) || null;
-          if (insumoAd) adicionesTotal += Number(insumoAd.precioAdicion || 0) * adCant;
+          const isExplicitNonAdicionWompi =
+            insumoAd && insumoAd.esAdicion !== undefined
+              ? Number(insumoAd.esAdicion) !== 1
+              : !(Number(insumoAd?.precioAdicion || 0) > 0);
+          if (
+            !insumoAd ||
+            isExplicitNonAdicionWompi ||
+            Number(insumoAd.estado) === 0 ||
+            Number(insumoAd.eliminado || 0) === 1
+          ) {
+            const err = new Error(
+              `La adición/topping "${insumoAd?.nombre || `#${adId}`}" no está disponible o está agotada.`
+            );
+            err.statusCode = 409;
+            err.code = 'INSUFFICIENT_STOCK';
+            throw err;
+          }
+          adicionesTotal += Number(insumoAd.precioAdicion || 0) * adCant;
         }
       }
 

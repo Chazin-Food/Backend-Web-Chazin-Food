@@ -2,7 +2,7 @@ const { Op } = require('sequelize');
 const { Product, CategoriaProducto, Evento, Variante, VarianteInsumo, ComboProducto, FichaTecnica, DetalleFichaInsumo, Insumo, LoteInsumo, DetalleVentaProducto, Resena } = require('../../persistence/models');
 const FichaTecnicaService = require('./fichaTecnicaService');
 const EventoService = require('./eventoService');
-const { ensureVarianteEventoSchemaOnce } = require('../../infrastructure/utils/dbUtils');
+const { ensureVarianteEventoSchemaOnce, ensureInsumoVentaProductoSchemaOnce } = require('../../infrastructure/utils/dbUtils');
 const { getColombiaDateISO } = require('../../infrastructure/utils/colombiaDateUtils');
 const { computeInsumoStockBreakdown, groupLotesByInsumo } = require('../../infrastructure/utils/stockFefoUtils');
 const {
@@ -253,7 +253,7 @@ class ProductService {
   }
 
   static async _queryFormattedProducts({ eliminado = 0, order = [['idProducto', 'ASC']], onlyActiveVariants = false } = {}) {
-    await ensureVarianteEventoSchemaOnce();
+    await Promise.all([ensureVarianteEventoSchemaOnce(), ensureInsumoVentaProductoSchemaOnce()]);
     const todayCol = getColombiaDateISO();
     const [products, fichas, allInsumos, allLotes, ventasPorVariante, activeAssocEvents] = await Promise.all([
       Product.findAll({
@@ -346,7 +346,7 @@ class ProductService {
           model: DetalleFichaInsumo,
           as: 'detalles',
           separate: true,
-          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'descripcion', 'stock', 'unidadMedida', 'estado', 'eliminado', 'fechaVencimiento', 'precioUnitario'] }]
+          include: [{ model: Insumo, as: 'insumo', attributes: ['idInsumo', 'nombre', 'descripcion', 'stock', 'unidadMedida', 'estado', 'eliminado', 'fechaVencimiento', 'precioUnitario', 'precioVenta', 'esProducto'] }]
         }
       ],
       order: [['idFichaTecnica', 'ASC']]
@@ -354,7 +354,7 @@ class ProductService {
 
       // Cargar todos los insumos para bebidas o productos directos sin ficha técnica
       Insumo.findAll({
-        attributes: ['idInsumo', 'nombre', 'descripcion', 'stock', 'unidadMedida', 'precioUnitario', 'estado', 'eliminado', 'fechaVencimiento']
+        attributes: ['idInsumo', 'nombre', 'descripcion', 'stock', 'unidadMedida', 'precioUnitario', 'precioVenta', 'esProducto', 'estado', 'eliminado', 'fechaVencimiento']
       }).catch(() => []),
 
       // Carga masiva de lotes (1 sola consulta, sin N+1) para calcular disponibilidad estrictamente con stock vigente (FEFO)
@@ -469,10 +469,16 @@ class ProductService {
         return evaluateDirectInsumo(insumoByIdMap.get(directInsumoId));
       }
 
-      const matchedByName = allInsumos.find(ins => {
-        const iName = String(ins.nombre || '').toLowerCase().trim();
-        return iName && rawName && (iName === rawName || (rawName.startsWith(iName) && iName.length >= 6));
-      });
+      const activeInsumosDirect = allInsumos.filter(ins => Number(ins.eliminado || 0) !== 1);
+      const matchedByName =
+        activeInsumosDirect.find(ins => {
+          const iName = String(ins.nombre || '').toLowerCase().trim();
+          return Number(ins.esProducto || 0) === 1 && iName && rawName && (iName === rawName || (rawName.startsWith(iName) && iName.length >= 6));
+        }) ||
+        activeInsumosDirect.find(ins => {
+          const iName = String(ins.nombre || '').toLowerCase().trim();
+          return iName && rawName && (iName === rawName || (rawName.startsWith(iName) && iName.length >= 6));
+        });
       if (matchedByName) {
         return evaluateDirectInsumo(matchedByName);
       }
@@ -547,7 +553,9 @@ class ProductService {
         stockVencido: bd ? bd.stockVencido : 0,
         vencido: bd ? Boolean(bd.isExpired) : false,
         controlarStock: bd ? Boolean(bd.controlarStock) : true,
-        precioUnitario: Number(rawIns.precioUnitario || 0)
+        precioUnitario: Number(rawIns.precioUnitario || 0),
+        precioVenta: Number(rawIns.precioVenta || 0),
+        esProducto: rawIns.esProducto ? 1 : 0
       };
     };
 
@@ -644,8 +652,8 @@ class ProductService {
                     insumo: serializeDetalleInsumo(insRef)
                   };
                 });
-              } else if (baseFichaProd && Array.isArray(baseFichaProd.detalles) && baseFichaProd.detalles.length > 0 && rawDeltas.length > 0) {
-                mappedDetalles = buildEffectiveDetallesFromDeltas(baseFichaProd.detalles, rawDeltas, insumoByIdMap).map((d) => ({
+              } else if (rawDeltas.length > 0) {
+                mappedDetalles = buildEffectiveDetallesFromDeltas(baseFichaProd?.detalles || [], rawDeltas, insumoByIdMap).map((d) => ({
                   ...d,
                   insumo: serializeDetalleInsumo(d.insumo || insumoByIdMap.get(Number(d.idInsumo)) || null)
                 }));
@@ -766,20 +774,25 @@ class ProductService {
           for (const it of p.itemsCombo) {
             const comp = it.productoComponente;
             const reqCompQty = Math.max(1, Number(it.cantidad || 1));
-            if (comp) {
-              if (
-                hasConfigurableComboDrinks &&
-                isDrinkInsumoOrProduct({ idProducto: comp.idProducto, nombre: comp.nombre })
-              ) {
-                continue;
-              }
-              if (comp.estado === 0 || Number(comp.eliminado) === 1) {
+            if (!comp) {
+              if (!it.esOpcional) {
                 minCombo = 0;
                 break;
               }
-              const compStock = computeSingleProductStock(comp);
-              minCombo = Math.min(minCombo, Math.floor(compStock / reqCompQty));
+              continue;
             }
+            if (
+              hasConfigurableComboDrinks &&
+              isDrinkInsumoOrProduct({ idProducto: comp.idProducto, nombre: comp.nombre })
+            ) {
+              continue;
+            }
+            if (comp.estado === 0 || Number(comp.eliminado) === 1) {
+              minCombo = 0;
+              break;
+            }
+            const compStock = computeSingleProductStock(comp);
+            minCombo = Math.min(minCombo, Math.floor(compStock / reqCompQty));
           }
           stockDisponible = minCombo === Infinity ? 0 : minCombo;
         }
