@@ -100,37 +100,50 @@ function isValidCompletedOrApprovedSale(v) {
   return true;
 }
 
-function isValidPurchaseForDashboard(c) {
-  if (!c) return false;
-  const st = String(c.estado || '').toUpperCase().trim();
-  return st !== 'CANCELADA' && st !== 'ANULADA';
+function parseCompraCancelacionObj(raw) {
+  if (!raw) return null;
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (_) {
+      return null;
+    }
+  }
+  return parsed && !Array.isArray(parsed) && typeof parsed === 'object' ? parsed : null;
 }
 
 function getPurchaseNetAmount(c) {
-  if (!isValidPurchaseForDashboard(c)) return 0;
+  if (!c) return 0;
+  const st = String(c.estado || '').toUpperCase().trim();
   const rawTotal = c.total !== undefined && c.total !== null && c.total !== ''
     ? c.total
     : c.subtotal;
   const totalCompra = Math.max(0, parseFloat(rawTotal || 0) || 0);
-  const st = String(c.estado || '').toUpperCase().trim();
-  if (st === 'DEVUELTA_PARCIAL' && c.detallesCancelacion) {
-    let dc = null;
-    try {
-      dc = typeof c.detallesCancelacion === 'string' && (c.detallesCancelacion.startsWith('{') || c.detallesCancelacion.startsWith('['))
-        ? JSON.parse(c.detallesCancelacion)
-        : c.detallesCancelacion;
-    } catch (_) {
-      dc = null;
-    }
-    const dcObj = dc && !Array.isArray(dc) && typeof dc === 'object' ? dc : null;
-    if (dcObj) {
-      const estDinero = String(dcObj.estadoDinero || '').toUpperCase().trim();
-      const montoReemb = parseFloat(dcObj.montoReembolsado || 0) || 0;
-      const descReemb = estDinero !== 'NO_APLICA' ? montoReemb : 0;
-      return Math.max(0, totalCompra - descReemb);
+  const dcObj = parseCompraCancelacionObj(c.detallesCancelacion);
+  const estDinero = String(dcObj?.estadoDinero || '').toUpperCase().trim();
+  const montoReemb = Math.max(0, parseFloat(dcObj?.montoReembolsado || 0) || 0);
+
+  if (st === 'CANCELADA' || st === 'ANULADA') {
+    if (!dcObj) return 0;
+    if (estDinero === 'NO_APLICA') return totalCompra;
+    if (montoReemb > 0) return Math.max(0, Math.round((totalCompra - montoReemb) * 100) / 100);
+    return 0;
+  }
+
+  if ((st === 'DEVUELTA_PARCIAL' || st === 'EN_ESPERA') && dcObj) {
+    if (estDinero !== 'NO_APLICA' && montoReemb > 0) {
+      return Math.max(0, Math.round((totalCompra - montoReemb) * 100) / 100);
     }
   }
   return totalCompra;
+}
+
+function isValidPurchaseForDashboard(c) {
+  if (!c) return false;
+  return getPurchaseNetAmount(c) > 0;
 }
 
 function isOnlineOrDomicilioSale(v) {
@@ -608,12 +621,6 @@ class DashboardService {
             raw: true
           }).catch(() => []),
           Compra.findAll({
-            where: {
-              [Op.or]: [
-                { estado: null },
-                { estado: { [Op.notIn]: ['CANCELADA', 'ANULADA'] } }
-              ]
-            },
             attributes: ['fechaCompra', 'total', 'subtotal', 'estado', 'detallesCancelacion'],
             raw: true
           }).catch(() => [])
@@ -731,10 +738,6 @@ class DashboardService {
           ...(fechaVentaCond ? { fechaVenta: fechaVentaCond } : {})
         };
         const compraWhere = {
-          [Op.or]: [
-            { estado: null },
-            { estado: { [Op.notIn]: ['CANCELADA', 'ANULADA'] } }
-          ],
           ...(fechaCompraCond ? { fechaCompra: fechaCompraCond } : {})
         };
         const [vRaw, cRaw] = await Promise.all([

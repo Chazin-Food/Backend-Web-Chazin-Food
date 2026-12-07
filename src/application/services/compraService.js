@@ -59,6 +59,71 @@ function formatCompraInsumo(insumoObj) {
   };
 }
 
+function parseDetallesCancelacionObj(raw) {
+  if (!raw) return null;
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (_) {
+      return null;
+    }
+  }
+  return parsed && !Array.isArray(parsed) && typeof parsed === 'object' ? parsed : null;
+}
+
+function normalizeEstadoDinero(rawEstado) {
+  const est = String(rawEstado || 'REEMBOLSADO').trim().toUpperCase();
+  if (est === 'PENDIENTE' || est === 'EN_PROCESO') return 'EN_PROCESO';
+  if (est === 'ENTREGA_INMEDIATA' || est === 'REEMBOLSADO') return 'REEMBOLSADO';
+  if (est === 'SALDO_A_FAVOR') return 'SALDO_A_FAVOR';
+  if (est === 'NO_APLICA') return 'NO_APLICA';
+  return 'REEMBOLSADO';
+}
+
+function roundQty(val) {
+  return Math.round((Number(val) || 0) * 100) / 100;
+}
+
+function isInsumoActivoRecord(insumo) {
+  if (!insumo || Number(insumo.eliminado || 0) === 1) return false;
+  const est = insumo.estado;
+  if (est === undefined || est === null) return true;
+  return est === 1 || est === '1' || est === true || String(est).trim().toLowerCase() === 'activo';
+}
+
+/**
+ * Calcula la inversión neta real de una compra considerando anulaciones, cambios de producto y reembolsos:
+ * - Cambio de producto / merma sin devolución de dinero (estadoDinero = NO_APLICA): la inversión se mantiene.
+ * - Reembolso o saldo a favor: descuenta el monto reembolsado del total de compra.
+ * - Cancelación simple legacy (sin detallesCancelacion estructurado): inversión neta = 0.
+ */
+function calcularInversionNetaCompra(estado, total, detallesCancelacion) {
+  const e = String(estado || '').trim().toUpperCase();
+  const totalCompra = Math.max(0, parseFloat(total) || 0);
+  const dcObj = parseDetallesCancelacionObj(detallesCancelacion);
+  const estDinero = String(dcObj?.estadoDinero || '').trim().toUpperCase();
+  const montoReemb = Math.max(0, parseFloat(dcObj?.montoReembolsado || 0) || 0);
+
+  if (e === 'CANCELADA' || e === 'ANULADA') {
+    if (!dcObj) return 0;
+    if (estDinero === 'NO_APLICA') return totalCompra;
+    if (montoReemb > 0) return Math.max(0, roundQty(totalCompra - montoReemb));
+    return 0;
+  }
+
+  if (e === 'DEVUELTA_PARCIAL' || e === 'EN_ESPERA') {
+    if (dcObj && estDinero !== 'NO_APLICA' && montoReemb > 0) {
+      return Math.max(0, roundQty(totalCompra - montoReemb));
+    }
+    return totalCompra;
+  }
+
+  return totalCompra;
+}
+
 class CompraService {
   static async getAll(filterObj = {}) {
     const { isPaginated, page, limit, offset } = parsePaginationParams(filterObj, { defaultLimit: 5, maxLimit: 100 });
@@ -130,17 +195,9 @@ class CompraService {
       let montoReembolsoPendiente = 0;
       for (const r of allStatusRows) {
         const e = String(r.estado || '').toUpperCase();
-        let dc = null;
-        if (r.detallesCancelacion) {
-          try {
-            dc = typeof r.detallesCancelacion === 'string' && (r.detallesCancelacion.startsWith('{') || r.detallesCancelacion.startsWith('['))
-              ? JSON.parse(r.detallesCancelacion)
-              : r.detallesCancelacion;
-          } catch (_) { dc = null; }
-        }
-        const dcObj = (dc && !Array.isArray(dc) && typeof dc === 'object') ? dc : null;
+        const dcObj = parseDetallesCancelacionObj(r.detallesCancelacion);
         const estDinero = String(dcObj?.estadoDinero || '').toUpperCase();
-        const montoReemb = parseFloat(dcObj?.montoReembolsado || 0) || 0;
+        const montoReemb = Math.max(0, parseFloat(dcObj?.montoReembolsado || 0) || 0);
 
         if (e === 'COMPLETADA' || e === 'RECIBIDA') {
           completadas++;
@@ -150,13 +207,9 @@ class CompraService {
         }
         if (e === 'ANULADA' || e === 'CANCELADA') {
           anuladas++;
-        } else if (e === 'DEVUELTA_PARCIAL') {
-          const totalCompra = parseFloat(r.total) || 0;
-          const descReemb = estDinero !== 'NO_APLICA' ? montoReemb : 0;
-          montoTotal += Math.max(0, totalCompra - descReemb);
-        } else {
-          montoTotal += parseFloat(r.total) || 0;
         }
+
+        montoTotal += calcularInversionNetaCompra(e, r.total, dcObj);
 
         if (e === 'ANULADA' || e === 'CANCELADA' || e === 'DEVUELTA_PARCIAL' || e === 'EN_ESPERA') {
           if (estDinero === 'REEMBOLSADO' || estDinero === 'ENTREGA_INMEDIATA' || (!estDinero && montoReemb > 0)) {
@@ -801,7 +854,8 @@ class CompraService {
     return this.getById(id);
   }
 
-  static async _validarReemplazosAntesDeAplicar(parsedDetalles) {
+  static async _validarReemplazosAntesDeAplicar(parsedDetalles, opts = {}) {
+    const { transaction } = opts || {};
     const salidasPorInsumo = new Map();
     const entradasReemplazo = new Map();
 
@@ -809,7 +863,7 @@ class CompraService {
       const idInsumo = Number(item.idInsumo);
       const cantDev = parseFloat(item.cantidadCancelada || item.cantidad || 0);
       if (!idInsumo || cantDev <= 0) continue;
-      salidasPorInsumo.set(idInsumo, (salidasPorInsumo.get(idInsumo) || 0) + cantDev);
+      salidasPorInsumo.set(idInsumo, roundQty((salidasPorInsumo.get(idInsumo) || 0) + cantDev));
 
       const esCambio =
         item.tipoCompensacion === 'CAMBIO_PRODUCTO' ||
@@ -830,27 +884,35 @@ class CompraService {
         throw error;
       }
 
-      entradasReemplazo.set(idReemplazo, (entradasReemplazo.get(idReemplazo) || 0) + cantReemplazo);
+      entradasReemplazo.set(idReemplazo, roundQty((entradasReemplazo.get(idReemplazo) || 0) + cantReemplazo));
     }
 
     for (const [idReemplazo, cantReemplazoTotal] of entradasReemplazo.entries()) {
-      const insReemplazo = await Insumo.findByPk(idReemplazo);
+      const findOpts = transaction ? { transaction } : undefined;
+      const insReemplazo = await Insumo.findByPk(idReemplazo, findOpts);
       if (!insReemplazo || Number(insReemplazo.eliminado || 0) === 1) {
         const error = new Error('El insumo de reemplazo seleccionado no existe o fue eliminado.');
+        error.statusCode = 400;
+        throw error;
+      }
+      if (!isInsumoActivoRecord(insReemplazo)) {
+        const error = new Error(
+          `El insumo de reemplazo "${insReemplazo.nombre}" está inactivo y no puede ingresar al inventario. Actívalo primero o selecciona otro insumo.`
+        );
         error.statusCode = 400;
         throw error;
       }
       const controlarStock = !String(insReemplazo.descripcion || '').includes('[NO_STOCK_CONTROL]');
       const stockActualReemp = parseFloat(insReemplazo.stock) || 0;
       const salidaMismoInsumo = salidasPorInsumo.get(idReemplazo) || 0;
-      const stockBaseReemp = Math.max(0, stockActualReemp - salidaMismoInsumo);
+      const stockBaseReemp = Math.max(0, roundQty(stockActualReemp - salidaMismoInsumo));
       const stockMaxReemp = controlarStock && insReemplazo.stockMaximo !== undefined && insReemplazo.stockMaximo !== null
         ? parseFloat(insReemplazo.stockMaximo)
         : 0;
       const unidad = insReemplazo.unidadMedida || 'und';
 
-      if (controlarStock && stockMaxReemp > 0 && stockBaseReemp + cantReemplazoTotal > stockMaxReemp) {
-        const disponible = Math.max(0, Math.round((stockMaxReemp - stockBaseReemp) * 100) / 100);
+      if (controlarStock && stockMaxReemp > 0 && stockBaseReemp + cantReemplazoTotal > stockMaxReemp + 0.0001) {
+        const disponible = Math.max(0, roundQty(stockMaxReemp - stockBaseReemp));
         const msg = disponible <= 0
           ? `El insumo "${insReemplazo.nombre}" no tiene stock disponible (stock lleno: ${stockActualReemp} / ${stockMaxReemp} ${unidad}). Edita el stock máximo de ese insumo o cambia de insumo.`
           : `El insumo "${insReemplazo.nombre}" excede su stock máximo (${stockMaxReemp} ${unidad}). Stock actual: ${stockActualReemp}, espacio disponible: ${disponible} ${unidad}. Edita el stock máximo o cambia de insumo.`;
@@ -861,374 +923,326 @@ class CompraService {
     }
   }
 
-  static async _aplicarMovimientosCancelacion({ compra, parsedDetalles, usuarioId, numeroFactura, proveedorNombre }) {
+  static async _emitirTrazabilidadMovimientos(trazabilidadQueue = []) {
+    for (const payload of trazabilidadQueue) {
+      await TrazabilidadService.create(payload).catch(e =>
+        console.warn('[COMPRA CANCELAR] Trazabilidad error:', e.message)
+      );
+    }
+  }
+
+  static async _aplicarMovimientosCancelacion({ compra, parsedDetalles, usuarioId, numeroFactura, proveedorNombre, transaction = null, deferTrazabilidad = false }) {
     const idCompra = Number(compra.idCompra || compra.id);
     const movimientos = { salidas: [], entradas: [] };
+    const trazabilidadQueue = [];
+    const txOpts = transaction ? { transaction } : {};
+    const lockOpts = transaction && transaction.LOCK?.UPDATE ? { transaction, lock: transaction.LOCK.UPDATE } : txOpts;
 
+    // FASE 1: Aplicar primero todas las SALIDAS de inventario y descuentos de lotes
     for (const item of parsedDetalles) {
       const idInsumo = Number(item.idInsumo);
       const cantDev = parseFloat(item.cantidadCancelada || item.cantidad || 0);
       if (!idInsumo || cantDev <= 0) continue;
 
-      try {
-        const insumo = await Insumo.findByPk(idInsumo);
-        if (insumo) {
-          const stockActual = parseFloat(insumo.stock) || 0;
-          const nuevoStock = Math.max(0, stockActual - cantDev);
-          await Insumo.update({ stock: nuevoStock }, { where: { idInsumo } });
+      const insumo = await Insumo.findByPk(idInsumo, lockOpts);
+      if (!insumo) continue;
 
-          movimientos.salidas.push({
-            idInsumo,
-            nombre: insumo.nombre,
-            cantidad: cantDev,
-            unidadMedida: insumo.unidadMedida || '',
-            stockAnterior: stockActual,
-            stockNuevo: nuevoStock
-          });
+      const stockActual = parseFloat(insumo.stock) || 0;
+      const nuevoStock = roundQty(Math.max(0, stockActual - cantDev));
+      await Insumo.update({ stock: nuevoStock }, { where: { idInsumo }, ...txOpts });
 
-          const lotesInsumo = await LoteInsumo.findAll({
-            where: { idCompra, idInsumo }
-          });
-          let restantePorDescontar = cantDev;
-          for (const lote of lotesInsumo) {
-            if (restantePorDescontar <= 0) break;
-            const disp = parseFloat(lote.cantidadDisponible) || 0;
-            const aDescontar = Math.min(disp, restantePorDescontar);
-            const nuevoDisp = Math.max(0, disp - aDescontar);
-            await LoteInsumo.update(
-              { cantidadDisponible: nuevoDisp, estado: nuevoDisp === 0 ? 'AGOTADO' : lote.estado },
-              { where: { idLote: lote.idLote } }
-            );
-            restantePorDescontar -= aDescontar;
-          }
+      movimientos.salidas.push({
+        idInsumo,
+        nombre: insumo.nombre,
+        cantidad: cantDev,
+        unidadMedida: insumo.unidadMedida || '',
+        stockAnterior: stockActual,
+        stockNuevo: nuevoStock
+      });
 
-          await TrazabilidadService.create({
-            tipo: 'Devolución de Compra',
-            entidadNombre: insumo.nombre,
-            detalle: `Devolución de insumo en compra ${numeroFactura} — Proveedor: ${proveedorNombre} | Cantidad devuelta: ${cantDev} ${insumo.unidadMedida || ''} | Motivo: ${item.motivo} | Compensación: ${item.tipoCompensacion}`,
-            idInsumo,
-            tipoMovimiento: 'Salida',
-            cantidad: cantDev,
-            motivo: `Devolución compra ${numeroFactura}: ${item.motivo}`,
-            usuarioId: usuarioId || null,
-            skipStockUpdate: true
-          }).catch(e => console.warn('[COMPRA CANCELAR] Trazabilidad error:', e.message));
-        }
-
-        const esCambio =
-          item.tipoCompensacion === 'CAMBIO_PRODUCTO' ||
-          item.tipoAccion === 'CAMBIO' ||
-          item.tipoOperacion === 'CAMBIO_PRODUCTO';
-        const idReemplazo = Number(item.insumoReemplazoId || item.idInsumoReemplazo || item.insumoReemplazo?.idInsumo || item.insumoReemplazo || 0);
-
-        if (esCambio && idReemplazo) {
-          const cantReemplazo = parseFloat(item.cantidadReemplazo || item.insumoReemplazo?.cantidad || cantDev) || 0;
-          const numLoteReemplazo = item.numeroLoteReemplazo || item.insumoReemplazo?.numeroLote || `LOT-REP-${idCompra}-${Date.now().toString().slice(-4)}`;
-          const fVencReemplazo = item.fechaVencimientoReemplazo || item.insumoReemplazo?.fechaVencimiento || null;
-
-          const insReemplazo = await Insumo.findByPk(idReemplazo);
-          if (insReemplazo && cantReemplazo > 0) {
-            const stockActualReemp = parseFloat(insReemplazo.stock) || 0;
-            const nuevoStockReemp = stockActualReemp + cantReemplazo;
-            await Insumo.update(
-              { stock: nuevoStockReemp, ...(nuevoStockReemp > 0 ? { estado: 1 } : {}) },
-              { where: { idInsumo: idReemplazo } }
-            );
-
-            await LoteInsumo.create({
-              idInsumo: idReemplazo,
-              idCompra,
-              numeroLote: numLoteReemplazo,
-              cantidad: cantReemplazo,
-              cantidadDisponible: cantReemplazo,
-              fechaVencimiento: fVencReemplazo,
-              estado: 'ACTIVO'
-            }).catch(e => console.warn('[COMPRA CANCELAR] Error creando lote reemplazo:', e.message));
-
-            movimientos.entradas.push({
-              idInsumo: idReemplazo,
-              nombre: insReemplazo.nombre,
-              cantidad: cantReemplazo,
-              unidadMedida: insReemplazo.unidadMedida || item.unidadReemplazo || '',
-              stockAnterior: stockActualReemp,
-              stockNuevo: nuevoStockReemp,
-              numeroLote: numLoteReemplazo
-            });
-
-            await TrazabilidadService.create({
-              tipo: 'Reemplazo por Devolución',
-              entidadNombre: insReemplazo.nombre,
-              detalle: `Entrada por cambio de producto en compra ${numeroFactura} — Proveedor: ${proveedorNombre} | Cantidad: ${cantReemplazo} ${insReemplazo.unidadMedida || ''} | Lote: ${numLoteReemplazo}`,
-              idInsumo: idReemplazo,
-              tipoMovimiento: 'Entrada',
-              cantidad: cantReemplazo,
-              motivo: `Reposición por devolución en compra ${numeroFactura}`,
-              usuarioId: usuarioId || null,
-              skipStockUpdate: true
-            }).catch(e => console.warn('[COMPRA CANCELAR] Trazabilidad reemplazo error:', e.message));
-          }
-        }
-      } catch (err) {
-        console.warn(`[COMPRA CANCELAR] Error procesando insumo #${idInsumo}:`, err.message);
+      const lotesInsumo = await LoteInsumo.findAll({
+        where: { idCompra, idInsumo },
+        order: [['idLote', 'ASC']],
+        ...txOpts
+      });
+      let restantePorDescontar = cantDev;
+      for (const lote of lotesInsumo) {
+        if (restantePorDescontar <= 0.0001) break;
+        const disp = parseFloat(lote.cantidadDisponible) || 0;
+        if (disp <= 0) continue;
+        const aDescontar = Math.min(disp, restantePorDescontar);
+        const nuevoDisp = roundQty(Math.max(0, disp - aDescontar));
+        await LoteInsumo.update(
+          { cantidadDisponible: nuevoDisp, estado: nuevoDisp <= 0 ? 'AGOTADO' : lote.estado },
+          { where: { idLote: lote.idLote }, ...txOpts }
+        );
+        restantePorDescontar = roundQty(Math.max(0, restantePorDescontar - aDescontar));
       }
+
+      trazabilidadQueue.push({
+        tipo: 'Devolución de Compra',
+        entidadNombre: insumo.nombre,
+        detalle: `Devolución de insumo en compra ${numeroFactura} — Proveedor: ${proveedorNombre} | Cantidad devuelta: ${cantDev} ${insumo.unidadMedida || ''} | Motivo: ${item.motivo} | Compensación: ${item.tipoCompensacion}`,
+        idInsumo,
+        tipoMovimiento: 'Salida',
+        cantidad: cantDev,
+        motivo: `Devolución compra ${numeroFactura}: ${item.motivo}`,
+        usuarioId: usuarioId || null,
+        skipStockUpdate: true
+      });
     }
 
+    // FASE 2: Aplicar después todas las ENTRADAS por cambio de producto (ya con las salidas aplicadas)
+    let repIndex = 0;
+    for (const item of parsedDetalles) {
+      const idInsumo = Number(item.idInsumo);
+      const cantDev = parseFloat(item.cantidadCancelada || item.cantidad || 0);
+      if (!idInsumo || cantDev <= 0) continue;
+
+      const esCambio =
+        item.tipoCompensacion === 'CAMBIO_PRODUCTO' ||
+        item.tipoAccion === 'CAMBIO' ||
+        item.tipoOperacion === 'CAMBIO_PRODUCTO';
+      const idReemplazo = Number(item.insumoReemplazoId || item.idInsumoReemplazo || item.insumoReemplazo?.idInsumo || item.insumoReemplazo || 0);
+
+      if (!esCambio || !idReemplazo) continue;
+
+      repIndex += 1;
+      const cantReemplazo = parseFloat(item.cantidadReemplazo || item.insumoReemplazo?.cantidad || cantDev) || 0;
+      if (cantReemplazo <= 0) continue;
+
+      const numLoteReemplazo =
+        (item.numeroLoteReemplazo && String(item.numeroLoteReemplazo).trim()) ||
+        (item.insumoReemplazo?.numeroLote && String(item.insumoReemplazo.numeroLote).trim()) ||
+        `LOT-REP-${idCompra}-${Date.now().toString().slice(-4)}-${repIndex}`;
+      const fVencReemplazo = item.fechaVencimientoReemplazo || item.insumoReemplazo?.fechaVencimiento || null;
+
+      const insReemplazo = await Insumo.findByPk(idReemplazo, lockOpts);
+      if (!insReemplazo) continue;
+
+      const stockActualReemp = parseFloat(insReemplazo.stock) || 0;
+      const nuevoStockReemp = roundQty(stockActualReemp + cantReemplazo);
+      await Insumo.update(
+        { stock: nuevoStockReemp, ...(nuevoStockReemp > 0 ? { estado: 1 } : {}) },
+        { where: { idInsumo: idReemplazo }, ...txOpts }
+      );
+
+      await LoteInsumo.create({
+        idInsumo: idReemplazo,
+        idCompra,
+        numeroLote: numLoteReemplazo,
+        cantidad: cantReemplazo,
+        cantidadDisponible: cantReemplazo,
+        fechaVencimiento: fVencReemplazo,
+        estado: 'ACTIVO'
+      }, txOpts);
+
+      movimientos.entradas.push({
+        idInsumo: idReemplazo,
+        nombre: insReemplazo.nombre,
+        cantidad: cantReemplazo,
+        unidadMedida: insReemplazo.unidadMedida || item.unidadReemplazo || '',
+        stockAnterior: stockActualReemp,
+        stockNuevo: nuevoStockReemp,
+        numeroLote: numLoteReemplazo
+      });
+
+      trazabilidadQueue.push({
+        tipo: 'Reemplazo por Devolución',
+        entidadNombre: insReemplazo.nombre,
+        detalle: `Entrada por cambio de producto en compra ${numeroFactura} — Proveedor: ${proveedorNombre} | Cantidad: ${cantReemplazo} ${insReemplazo.unidadMedida || ''} | Lote: ${numLoteReemplazo}`,
+        idInsumo: idReemplazo,
+        tipoMovimiento: 'Entrada',
+        cantidad: cantReemplazo,
+        motivo: `Reposición por devolución en compra ${numeroFactura}`,
+        usuarioId: usuarioId || null,
+        skipStockUpdate: true
+      });
+    }
+
+    if (deferTrazabilidad) {
+      return { movimientos, trazabilidadQueue };
+    }
+    await this._emitirTrazabilidadMovimientos(trazabilidadQueue);
     return movimientos;
   }
 
   static async cancelar(id, opts = {}) {
     const { motivo, detallesCancelacion, cantidadesAjuste, usuarioId, fechaCancelacion, tipoCompensacion } = opts;
-    const c = await Compra.findByPk(id, {
-      include: [
-        { model: Proveedor, as: 'proveedor', attributes: ['idProveedor', 'nombre'] },
-        { model: DetalleCompraInsumo, as: 'detalles', include: [{ model: Insumo, as: 'insumo' }] },
-        { model: LoteInsumo, as: 'lotes' }
-      ]
-    });
-    if (!c) {
-      const error = new Error('Compra no encontrada');
-      error.statusCode = 404;
-      throw error;
-    }
+    const t = await sequelize.transaction();
+    let movimientos = { salidas: [], entradas: [] };
+    let trazabilidadQueue = [];
 
-    const estadoActualUpper = String(c.estado || '').toUpperCase();
-    if (estadoActualUpper === 'CANCELADA' || estadoActualUpper === 'ANULADA') {
-      const error = new Error('Esta compra ya fue cancelada o anulada anteriormente.');
-      error.statusCode = 400;
-      throw error;
-    }
-    if (estadoActualUpper === 'DEVUELTA_PARCIAL') {
-      const error = new Error('Esta compra ya tiene una devolución aplicada.');
-      error.statusCode = 400;
-      throw error;
-    }
-    if (estadoActualUpper === 'EN_ESPERA') {
-      const error = new Error('Esta compra ya está en espera de confirmación de recepción.');
-      error.statusCode = 400;
-      throw error;
-    }
+    try {
+      const c = await Compra.findByPk(id, {
+        include: [
+          { model: Proveedor, as: 'proveedor', attributes: ['idProveedor', 'nombre'] },
+          { model: DetalleCompraInsumo, as: 'detalles', include: [{ model: Insumo, as: 'insumo' }] },
+          { model: LoteInsumo, as: 'lotes' }
+        ],
+        transaction: t
+      });
+      if (!c) {
+        const error = new Error('Compra no encontrada');
+        error.statusCode = 404;
+        throw error;
+      }
 
-    // Validar que la fecha de cancelación/devolución corresponda estrictamente a hoy en Colombia
-    const hoyColombia = getColombiaDateISO();
-    let rawDetObj = null;
-    if (detallesCancelacion) {
-      try {
-        const tmp = typeof detallesCancelacion === 'string' ? JSON.parse(detallesCancelacion) : detallesCancelacion;
-        if (tmp && typeof tmp === 'object' && !Array.isArray(tmp)) rawDetObj = tmp;
-      } catch (_) {}
-    }
+      // Bloqueo de fila directo sobre compra (evita FOR UPDATE en outer joins en MySQL/TiDB)
+      if (t.LOCK?.UPDATE) {
+        await Compra.findByPk(id, {
+          attributes: ['idCompra', 'estado'],
+          transaction: t,
+          lock: t.LOCK.UPDATE
+        });
+      }
 
-    const fechaCheck = rawDetObj?.fecha || (fechaCancelacion ? extractDateOnlyISO(fechaCancelacion) : null);
-    if (fechaCheck && fechaCheck !== hoyColombia) {
-      const error = new Error(`La fecha del movimiento debe corresponder estrictamente al día de hoy (${hoyColombia}). No se permiten fechas pasadas ni futuras.`);
-      error.statusCode = 400;
-      throw error;
-    }
+      const estadoActualUpper = String(c.estado || '').toUpperCase();
+      if (estadoActualUpper === 'CANCELADA' || estadoActualUpper === 'ANULADA') {
+        const error = new Error('Esta compra ya fue cancelada o anulada anteriormente.');
+        error.statusCode = 400;
+        throw error;
+      }
+      if (estadoActualUpper === 'DEVUELTA_PARCIAL') {
+        const error = new Error('Esta compra ya tiene una devolución aplicada.');
+        error.statusCode = 400;
+        throw error;
+      }
+      if (estadoActualUpper === 'EN_ESPERA') {
+        const error = new Error('Esta compra ya está en espera de confirmación de recepción.');
+        error.statusCode = 400;
+        throw error;
+      }
 
-    let parsedDetalles = [];
-    if (detallesCancelacion) {
-      try {
-        const rawParsed = typeof detallesCancelacion === 'string'
-          ? JSON.parse(detallesCancelacion)
-          : detallesCancelacion;
-        if (Array.isArray(rawParsed)) {
-          parsedDetalles = rawParsed;
-        } else if (rawParsed && typeof rawParsed === 'object' && Array.isArray(rawParsed.items)) {
-          parsedDetalles = rawParsed.items;
-        } else {
+      // Validar que la fecha de cancelación/devolución corresponda estrictamente a hoy en Colombia
+      const hoyColombia = getColombiaDateISO();
+      const rawDetObj = parseDetallesCancelacionObj(detallesCancelacion);
+
+      const fechaCheck = rawDetObj?.fecha || (fechaCancelacion ? extractDateOnlyISO(fechaCancelacion) : null);
+      if (fechaCheck && fechaCheck !== hoyColombia) {
+        const error = new Error(`La fecha del movimiento debe corresponder estrictamente al día de hoy (${hoyColombia}). No se permiten fechas pasadas ni futuras.`);
+        error.statusCode = 400;
+        throw error;
+      }
+
+      let parsedDetalles = [];
+      if (detallesCancelacion) {
+        try {
+          const rawParsed = typeof detallesCancelacion === 'string'
+            ? JSON.parse(detallesCancelacion)
+            : detallesCancelacion;
+          if (Array.isArray(rawParsed)) {
+            parsedDetalles = rawParsed;
+          } else if (rawParsed && typeof rawParsed === 'object' && Array.isArray(rawParsed.items)) {
+            parsedDetalles = rawParsed.items;
+          } else {
+            parsedDetalles = [];
+          }
+        } catch (_) {
           parsedDetalles = [];
         }
-      } catch (_) {
-        parsedDetalles = [];
-      }
-    } else if (Array.isArray(cantidadesAjuste) && cantidadesAjuste.length > 0) {
-      parsedDetalles = cantidadesAjuste;
-    } else {
-      parsedDetalles = (c.detalles || []).map(d => ({
-        idInsumo: d.idInsumo,
-        nombre: d.insumo ? d.insumo.nombre : `Insumo #${d.idInsumo}`,
-        unidadMedida: d.insumo ? d.insumo.unidadMedida : '',
-        cantidadCancelada: parseFloat(d.cantidad) || 0,
-        subtotal: parseFloat(d.subtotal) || 0,
-        ivaCancelado: parseFloat(d.iva || 0),
-        subtotalConIva: (parseFloat(d.subtotal) || 0) + (parseFloat(d.iva || 0)),
-        motivo: motivo || 'Devolución completa de compra',
-        tipoCompensacion: tipoCompensacion || 'DEVOLUCION_DINERO'
-      }));
-    }
-
-    const tipoOperacionRoot = rawDetObj?.tipoOperacion || tipoCompensacion || 'PRODUCTO_VENCIDO';
-    let ivaRevertidoTotal = 0;
-    let baseRevertidaTotal = 0;
-
-    // Normalizar ítems, resolver tipoCompensacion real y calcular IVA proporcional
-    parsedDetalles = (Array.isArray(parsedDetalles) ? parsedDetalles : []).map(item => {
-      const idIns = Number(item.idInsumo);
-      const cantDev = parseFloat(item.cantidadCancelada || item.cantidad || 0);
-      const detOrig = (c.detalles || []).find(d => Number(d.idInsumo) === idIns);
-      const cantOrig = parseFloat(detOrig?.cantidad) || 0;
-      const precioUnit = parseFloat(detOrig?.precioUnitario ?? item.precioUnitario) || 0;
-      const subtotalBase = Math.round(cantDev * precioUnit * 100) / 100;
-      const ivaOrigItem = parseFloat(detOrig?.iva || 0) ||
-        (detOrig?.incluyeIva ? Math.round((parseFloat(detOrig.subtotal || 0) * ((parseFloat(detOrig.porcentajeIva) || 0) / 100)) * 100) / 100 : 0);
-      const ivaItemCanc = cantOrig > 0
-        ? Math.round((ivaOrigItem * (cantDev / cantOrig)) * 100) / 100
-        : (parseFloat(item.ivaCancelado || 0) || 0);
-      const subtotalConIva = Math.round((subtotalBase + ivaItemCanc) * 100) / 100;
-
-      if (cantDev > 0) {
-        baseRevertidaTotal += subtotalBase;
-        ivaRevertidoTotal += ivaItemCanc;
+      } else if (Array.isArray(cantidadesAjuste) && cantidadesAjuste.length > 0) {
+        parsedDetalles = cantidadesAjuste;
+      } else {
+        parsedDetalles = (c.detalles || []).map(d => ({
+          idInsumo: d.idInsumo,
+          nombre: d.insumo ? d.insumo.nombre : `Insumo #${d.idInsumo}`,
+          unidadMedida: d.insumo ? d.insumo.unidadMedida : '',
+          cantidadCancelada: parseFloat(d.cantidad) || 0,
+          subtotal: parseFloat(d.subtotal) || 0,
+          ivaCancelado: parseFloat(d.iva || 0),
+          subtotalConIva: (parseFloat(d.subtotal) || 0) + (parseFloat(d.iva || 0)),
+          motivo: motivo || 'Devolución completa de compra',
+          tipoCompensacion: tipoCompensacion || 'DEVOLUCION_DINERO'
+        }));
       }
 
-      const itemMotivo = String(item.motivo || item.motivoIndividual || motivo || 'Devolución de insumo').trim();
-      const esCambioItem =
-        item.tipoAccion === 'CAMBIO' ||
-        item.tipoCompensacion === 'CAMBIO_PRODUCTO' ||
-        (tipoOperacionRoot === 'CAMBIO_PRODUCTO' && item.tipoAccion !== 'REEMBOLSO' && item.tipoAccion !== 'BAJA');
-      const resolvedComp = esCambioItem
-        ? 'CAMBIO_PRODUCTO'
-        : (item.tipoCompensacion || tipoCompensacion || 'DEVOLUCION_DINERO');
+      const tipoOperacionRoot = rawDetObj?.tipoOperacion || tipoCompensacion || 'PRODUCTO_VENCIDO';
+      let ivaRevertidoTotal = 0;
+      let baseRevertidaTotal = 0;
+      let totalCompraDetallesConIva = 0;
 
-      return {
-        ...item,
-        motivo: itemMotivo,
-        motivoIndividual: item.motivoIndividual || itemMotivo,
-        tipoAccion: esCambioItem ? 'CAMBIO' : (item.tipoAccion || 'REEMBOLSO'),
-        tipoCompensacion: resolvedComp,
-        tipoOperacion: tipoOperacionRoot,
-        subtotal: subtotalBase,
-        ivaCancelado: ivaItemCanc,
-        porcentajeIva: parseFloat(detOrig?.porcentajeIva || item.porcentajeIva || 0),
-        subtotalConIva
-      };
-    });
-
-    const totalRevertidoConIva = Math.round((baseRevertidaTotal + ivaRevertidoTotal) * 100) / 100;
-
-    // Validar insumos de reemplazo antes de mutar inventario
-    await this._validarReemplazosAntesDeAplicar(parsedDetalles);
-
-    const idCompra = Number(id);
-    const proveedorNombre = c.proveedor ? c.proveedor.nombre : 'Proveedor Genérico';
-    const numeroFactura = c.numeroFactura || `COMP-${String(idCompra).padStart(4, '0')}`;
-
-    // Determinar si es devolución total o parcial (Ítem #91)
-    let esTotal = true;
-    for (const d of (c.detalles || [])) {
-      const cantOriginal = parseFloat(d.cantidad) || 0;
-      const cantDevuelta = parsedDetalles
-        .filter(p => Number(p.idInsumo) === Number(d.idInsumo))
-        .reduce((sum, p) => sum + (parseFloat(p.cantidadCancelada || p.cantidad || 0)), 0);
-      if (cantDevuelta < cantOriginal - 0.001) {
-        esTotal = false;
-        break;
+      for (const d of (c.detalles || [])) {
+        const subOrig = parseFloat(d.subtotal) || (parseFloat(d.cantidad || 0) * parseFloat(d.precioUnitario || 0));
+        const ivaOrig = parseFloat(d.iva || 0) ||
+          (d.incluyeIva ? roundQty(subOrig * ((parseFloat(d.porcentajeIva) || 0) / 100)) : 0);
+        totalCompraDetallesConIva += subOrig + ivaOrig;
       }
-    }
 
-    const estadoMercanciaNorm = String(rawDetObj?.estadoMercancia || 'RECIBIDO').trim().toUpperCase();
-    const productosRecibidosAhora = estadoMercanciaNorm === 'RECIBIDO' || estadoMercanciaNorm === 'ENTREGADO';
-    const estadoDineroNorm = String(rawDetObj?.estadoDinero || 'REEMBOLSADO').trim().toUpperCase();
+      // Normalizar ítems, validar cantidades contra la compra original y calcular IVA proporcional
+      parsedDetalles = (Array.isArray(parsedDetalles) ? parsedDetalles : []).map(item => {
+        const idIns = Number(item.idInsumo);
+        const cantDev = parseFloat(item.cantidadCancelada ?? item.cantidad ?? 0);
+        if (cantDev < 0) {
+          const error = new Error('La cantidad a devolver no puede ser negativa.');
+          error.statusCode = 400;
+          throw error;
+        }
+        const detOrig = (c.detalles || []).find(d => Number(d.idInsumo) === idIns);
+        const cantOrig = parseFloat(detOrig?.cantidad) || 0;
+        if (detOrig && cantDev > cantOrig + 0.001) {
+          const nombreIns = detOrig.insumo?.nombre || item.nombre || `Insumo #${idIns}`;
+          const error = new Error(`La cantidad a devolver de "${nombreIns}" (${cantDev}) supera la cantidad comprada (${cantOrig}).`);
+          error.statusCode = 400;
+          throw error;
+        }
+        const precioUnit = parseFloat(detOrig?.precioUnitario ?? item.precioUnitario) || 0;
+        const subtotalBase = roundQty(cantDev * precioUnit);
+        const ivaOrigItem = parseFloat(detOrig?.iva || 0) ||
+          (detOrig?.incluyeIva ? roundQty(parseFloat(detOrig.subtotal || 0) * ((parseFloat(detOrig.porcentajeIva) || 0) / 100)) : 0);
+        const ivaItemCanc = cantOrig > 0
+          ? roundQty(ivaOrigItem * (cantDev / cantOrig))
+          : (parseFloat(item.ivaCancelado || 0) || 0);
+        const subtotalConIva = roundQty(subtotalBase + ivaItemCanc);
 
-    let movimientos = { salidas: [], entradas: [] };
-    if (productosRecibidosAhora) {
-      movimientos = await this._aplicarMovimientosCancelacion({
-        compra: c,
-        parsedDetalles,
-        usuarioId,
-        numeroFactura,
-        proveedorNombre
+        if (cantDev > 0) {
+          baseRevertidaTotal += subtotalBase;
+          ivaRevertidoTotal += ivaItemCanc;
+        }
+
+        const itemMotivo = String(item.motivo || item.motivoIndividual || motivo || 'Devolución de insumo').trim();
+        const esCambioItem =
+          item.tipoAccion === 'CAMBIO' ||
+          item.tipoCompensacion === 'CAMBIO_PRODUCTO' ||
+          (tipoOperacionRoot === 'CAMBIO_PRODUCTO' && item.tipoAccion !== 'REEMBOLSO' && item.tipoAccion !== 'BAJA' && item.tipoAccion !== 'DEVOLUCION_SIMPLE');
+        const resolvedComp = esCambioItem
+          ? 'CAMBIO_PRODUCTO'
+          : (item.tipoCompensacion || tipoCompensacion || 'DEVOLUCION_DINERO');
+
+        return {
+          ...item,
+          cantidadCancelada: cantDev,
+          motivo: itemMotivo,
+          motivoIndividual: item.motivoIndividual || itemMotivo,
+          tipoAccion: esCambioItem ? 'CAMBIO' : (item.tipoAccion || 'REEMBOLSO'),
+          tipoCompensacion: resolvedComp,
+          tipoOperacion: tipoOperacionRoot,
+          subtotal: subtotalBase,
+          ivaCancelado: ivaItemCanc,
+          porcentajeIva: parseFloat(detOrig?.porcentajeIva || item.porcentajeIva || 0),
+          subtotalConIva
+        };
       });
-    }
 
-    const nuevoEstado = productosRecibidosAhora
-      ? (esTotal ? ESTADO_CANCELADA : ESTADO_DEVUELTA_PARCIAL)
-      : ESTADO_EN_ESPERA;
+      const itemsConMovimiento = parsedDetalles.filter(it => (parseFloat(it.cantidadCancelada || 0) || 0) > 0);
+      if ((c.detalles || []).length > 0 && itemsConMovimiento.length === 0) {
+        const error = new Error('Debes indicar al menos un insumo con cantidad mayor a 0 para devolver o cambiar.');
+        error.statusCode = 400;
+        throw error;
+      }
 
-    const montoReembolsadoFinal = estadoDineroNorm === 'NO_APLICA'
-      ? 0
-      : (rawDetObj?.montoReembolsado !== undefined && rawDetObj?.montoReembolsado !== ''
-        ? Math.round((parseFloat(rawDetObj.montoReembolsado) || 0) * 100) / 100
-        : totalRevertidoConIva);
+      const totalRevertidoConIva = roundQty(baseRevertidaTotal + ivaRevertidoTotal);
+      const maxMontoCompra = roundQty(parseFloat(c.total) || totalCompraDetallesConIva || totalRevertidoConIva);
 
-    c.motivoCancelacion = motivo || 'Devolución de insumos';
-    if (rawDetObj) {
-      c.detallesCancelacion = JSON.stringify({
-        ...rawDetObj,
-        fecha: hoyColombia,
-        estadoMercancia: productosRecibidosAhora ? 'RECIBIDO' : 'EN_PROCESO',
-        estadoDinero: estadoDineroNorm,
-        inventarioAplicado: productosRecibidosAhora,
-        cicloDineroCerrado: estadoDineroNorm === 'REEMBOLSADO' || estadoDineroNorm === 'NO_APLICA' || estadoDineroNorm === 'SALDO_A_FAVOR',
-        subtotalRevertido: Math.round(baseRevertidaTotal * 100) / 100,
-        ivaRevertido: Math.round(ivaRevertidoTotal * 100) / 100,
-        totalRevertidoConIva,
-        montoReembolsado: montoReembolsadoFinal,
-        esTotal,
-        movimientosStock: movimientos,
-        items: parsedDetalles
-      });
-    } else {
-      c.detallesCancelacion = JSON.stringify(parsedDetalles);
-    }
-    if (usuarioId) c.usuarioCancelacionId = usuarioId;
-    c.fechaCancelacion = fechaCancelacion ? new Date(fechaCancelacion) : new Date();
-    c.estado = nuevoEstado;
-    await c.save();
+      // Validar insumos de reemplazo antes de mutar inventario
+      await this._validarReemplazosAntesDeAplicar(parsedDetalles, { transaction: t });
 
-    const updated = await this.getById(id);
-    return {
-      ...updated,
-      stockMovimientos: movimientos
-    };
-  }
+      const idCompra = Number(id);
+      const proveedorNombre = c.proveedor ? c.proveedor.nombre : 'Proveedor Genérico';
+      const numeroFactura = c.numeroFactura || `COMP-${String(idCompra).padStart(4, '0')}`;
 
-  static async confirmarRecepcionDevolucion(id, opts = {}) {
-    const { usuarioId, observaciones } = opts;
-    const c = await Compra.findByPk(id, {
-      include: [
-        { model: Proveedor, as: 'proveedor', attributes: ['idProveedor', 'nombre'] },
-        { model: DetalleCompraInsumo, as: 'detalles', include: [{ model: Insumo, as: 'insumo' }] },
-        { model: LoteInsumo, as: 'lotes' }
-      ]
-    });
-    if (!c) {
-      const error = new Error('Compra no encontrada');
-      error.statusCode = 404;
-      throw error;
-    }
-
-    let detObj = null;
-    try {
-      const parsed = typeof c.detallesCancelacion === 'string' ? JSON.parse(c.detallesCancelacion) : c.detallesCancelacion;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) detObj = parsed;
-    } catch (_) {}
-
-    const estadoUpper = String(c.estado || '').toUpperCase();
-    if (estadoUpper !== 'EN_ESPERA' && detObj?.inventarioAplicado !== false) {
-      const error = new Error('La recepción de productos de esta devolución ya fue confirmada anteriormente.');
-      error.statusCode = 400;
-      throw error;
-    }
-
-    const parsedDetalles = Array.isArray(detObj?.items) ? detObj.items : [];
-    await this._validarReemplazosAntesDeAplicar(parsedDetalles);
-
-    const idCompra = Number(id);
-    const proveedorNombre = c.proveedor ? c.proveedor.nombre : 'Proveedor Genérico';
-    const numeroFactura = c.numeroFactura || `COMP-${String(idCompra).padStart(4, '0')}`;
-
-    const movimientos = await this._aplicarMovimientosCancelacion({
-      compra: c,
-      parsedDetalles,
-      usuarioId,
-      numeroFactura,
-      proveedorNombre
-    });
-
-    let esTotal = detObj?.esTotal;
-    if (esTotal === undefined) {
-      esTotal = true;
+      // Determinar si es devolución total o parcial (Ítem #91)
+      let esTotal = true;
       for (const d of (c.detalles || [])) {
         const cantOriginal = parseFloat(d.cantidad) || 0;
         const cantDevuelta = parsedDetalles
@@ -1239,19 +1253,182 @@ class CompraService {
           break;
         }
       }
+
+      const estadoMercanciaNorm = String(rawDetObj?.estadoMercancia || 'RECIBIDO').trim().toUpperCase();
+      const productosRecibidosAhora = estadoMercanciaNorm === 'RECIBIDO' || estadoMercanciaNorm === 'ENTREGADO';
+      const estadoDineroNorm = normalizeEstadoDinero(rawDetObj?.estadoDinero);
+
+      const montoReembolsadoFinal = estadoDineroNorm === 'NO_APLICA'
+        ? 0
+        : (rawDetObj?.montoReembolsado !== undefined && rawDetObj?.montoReembolsado !== ''
+          ? roundQty(parseFloat(rawDetObj.montoReembolsado) || 0)
+          : totalRevertidoConIva);
+
+      if (estadoDineroNorm !== 'NO_APLICA' && montoReembolsadoFinal < 0) {
+        const error = new Error('El monto de reembolso no puede ser negativo.');
+        error.statusCode = 400;
+        throw error;
+      }
+      if (estadoDineroNorm !== 'NO_APLICA' && maxMontoCompra > 0 && montoReembolsadoFinal > maxMontoCompra + 0.01) {
+        const error = new Error(
+          `El monto de reembolso ($${montoReembolsadoFinal.toLocaleString('es-CO')}) no puede superar el total de la compra ($${maxMontoCompra.toLocaleString('es-CO')}).`
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+
+      if (productosRecibidosAhora) {
+        const stockRes = await this._aplicarMovimientosCancelacion({
+          compra: c,
+          parsedDetalles,
+          usuarioId,
+          numeroFactura,
+          proveedorNombre,
+          transaction: t,
+          deferTrazabilidad: true
+        });
+        movimientos = stockRes.movimientos;
+        trazabilidadQueue = stockRes.trazabilidadQueue;
+      }
+
+      const nuevoEstado = productosRecibidosAhora
+        ? (esTotal ? ESTADO_CANCELADA : ESTADO_DEVUELTA_PARCIAL)
+        : ESTADO_EN_ESPERA;
+
+      c.motivoCancelacion = motivo || 'Devolución de insumos';
+      if (rawDetObj) {
+        c.detallesCancelacion = JSON.stringify({
+          ...rawDetObj,
+          fecha: hoyColombia,
+          estadoMercancia: productosRecibidosAhora ? 'RECIBIDO' : 'EN_PROCESO',
+          estadoDinero: estadoDineroNorm,
+          inventarioAplicado: productosRecibidosAhora,
+          cicloDineroCerrado: estadoDineroNorm === 'REEMBOLSADO' || estadoDineroNorm === 'NO_APLICA' || estadoDineroNorm === 'SALDO_A_FAVOR',
+          subtotalRevertido: roundQty(baseRevertidaTotal),
+          ivaRevertido: roundQty(ivaRevertidoTotal),
+          totalRevertidoConIva,
+          montoReembolsado: montoReembolsadoFinal,
+          esTotal,
+          movimientosStock: movimientos,
+          items: parsedDetalles
+        });
+      } else {
+        c.detallesCancelacion = JSON.stringify(parsedDetalles);
+      }
+      if (usuarioId) c.usuarioCancelacionId = usuarioId;
+      c.fechaCancelacion = fechaCancelacion ? new Date(fechaCancelacion) : new Date();
+      c.estado = nuevoEstado;
+      await c.save({ transaction: t });
+
+      await t.commit();
+    } catch (err) {
+      try { if (!t.finished) await t.rollback(); } catch (_) {}
+      throw err;
     }
 
-    c.estado = esTotal ? ESTADO_CANCELADA : ESTADO_DEVUELTA_PARCIAL;
-    c.detallesCancelacion = JSON.stringify({
-      ...(detObj || {}),
-      estadoMercancia: 'RECIBIDO',
-      inventarioAplicado: true,
-      fechaConfirmacionRecepcion: new Date().toISOString(),
-      movimientosStock: movimientos,
-      ...(observaciones ? { observaciones: `${detObj?.observaciones ? `${detObj.observaciones} · ` : ''}${String(observaciones).trim()}` } : {}),
-      actualizadoEn: new Date().toISOString()
-    });
-    await c.save();
+    if (trazabilidadQueue.length > 0) {
+      await this._emitirTrazabilidadMovimientos(trazabilidadQueue);
+    }
+
+    const updated = await this.getById(id);
+    return {
+      ...updated,
+      stockMovimientos: movimientos
+    };
+  }
+
+  static async confirmarRecepcionDevolucion(id, opts = {}) {
+    const { usuarioId, observaciones } = opts;
+    const t = await sequelize.transaction();
+    let movimientos = { salidas: [], entradas: [] };
+    let trazabilidadQueue = [];
+
+    try {
+      const c = await Compra.findByPk(id, {
+        include: [
+          { model: Proveedor, as: 'proveedor', attributes: ['idProveedor', 'nombre'] },
+          { model: DetalleCompraInsumo, as: 'detalles', include: [{ model: Insumo, as: 'insumo' }] },
+          { model: LoteInsumo, as: 'lotes' }
+        ],
+        transaction: t
+      });
+      if (!c) {
+        const error = new Error('Compra no encontrada');
+        error.statusCode = 404;
+        throw error;
+      }
+
+      if (t.LOCK?.UPDATE) {
+        await Compra.findByPk(id, {
+          attributes: ['idCompra', 'estado'],
+          transaction: t,
+          lock: t.LOCK.UPDATE
+        });
+      }
+
+      const detObj = parseDetallesCancelacionObj(c.detallesCancelacion);
+      const estadoUpper = String(c.estado || '').toUpperCase();
+      if (estadoUpper !== 'EN_ESPERA' && detObj?.inventarioAplicado !== false) {
+        const error = new Error('La recepción de productos de esta devolución ya fue confirmada anteriormente.');
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const parsedDetalles = Array.isArray(detObj?.items) ? detObj.items : [];
+      await this._validarReemplazosAntesDeAplicar(parsedDetalles, { transaction: t });
+
+      const idCompra = Number(id);
+      const proveedorNombre = c.proveedor ? c.proveedor.nombre : 'Proveedor Genérico';
+      const numeroFactura = c.numeroFactura || `COMP-${String(idCompra).padStart(4, '0')}`;
+
+      const stockRes = await this._aplicarMovimientosCancelacion({
+        compra: c,
+        parsedDetalles,
+        usuarioId,
+        numeroFactura,
+        proveedorNombre,
+        transaction: t,
+        deferTrazabilidad: true
+      });
+      movimientos = stockRes.movimientos;
+      trazabilidadQueue = stockRes.trazabilidadQueue;
+
+      let esTotal = detObj?.esTotal;
+      if (esTotal === undefined) {
+        esTotal = true;
+        for (const d of (c.detalles || [])) {
+          const cantOriginal = parseFloat(d.cantidad) || 0;
+          const cantDevuelta = parsedDetalles
+            .filter(p => Number(p.idInsumo) === Number(d.idInsumo))
+            .reduce((sum, p) => sum + (parseFloat(p.cantidadCancelada || p.cantidad || 0)), 0);
+          if (cantDevuelta < cantOriginal - 0.001) {
+            esTotal = false;
+            break;
+          }
+        }
+      }
+
+      c.estado = esTotal ? ESTADO_CANCELADA : ESTADO_DEVUELTA_PARCIAL;
+      c.detallesCancelacion = JSON.stringify({
+        ...(detObj || {}),
+        estadoMercancia: 'RECIBIDO',
+        inventarioAplicado: true,
+        fechaConfirmacionRecepcion: new Date().toISOString(),
+        movimientosStock: movimientos,
+        ...(observaciones ? { observaciones: `${detObj?.observaciones ? `${detObj.observaciones} · ` : ''}${String(observaciones).trim()}` } : {}),
+        actualizadoEn: new Date().toISOString()
+      });
+      await c.save({ transaction: t });
+
+      await t.commit();
+    } catch (err) {
+      try { if (!t.finished) await t.rollback(); } catch (_) {}
+      throw err;
+    }
+
+    if (trazabilidadQueue.length > 0) {
+      await this._emitirTrazabilidadMovimientos(trazabilidadQueue);
+    }
 
     const updated = await this.getById(id);
     return {
@@ -1262,37 +1439,63 @@ class CompraService {
 
   static async confirmarReembolsoDevolucion(id, opts = {}) {
     const { metodoReembolso, referencia } = opts;
-    const c = await Compra.findByPk(id);
-    if (!c) {
-      const error = new Error('Compra no encontrada');
-      error.statusCode = 404;
-      throw error;
-    }
+    const t = await sequelize.transaction();
 
-    let detObj = {};
-    if (c.detallesCancelacion) {
-      try {
-        const parsed = typeof c.detallesCancelacion === 'string' ? JSON.parse(c.detallesCancelacion) : c.detallesCancelacion;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) detObj = parsed;
-      } catch (_) {}
-    }
+    try {
+      const findOpts = t.LOCK?.UPDATE ? { transaction: t, lock: t.LOCK.UPDATE } : { transaction: t };
+      const c = await Compra.findByPk(id, findOpts);
+      if (!c) {
+        const error = new Error('Compra no encontrada');
+        error.statusCode = 404;
+        throw error;
+      }
 
-    if (String(detObj.estadoDinero || '').toUpperCase() === 'REEMBOLSADO') {
-      const error = new Error('El dinero de esta devolución ya fue marcado como recibido.');
-      error.statusCode = 400;
-      throw error;
-    }
+      const detObj = parseDetallesCancelacionObj(c.detallesCancelacion);
+      if (!detObj) {
+        const error = new Error('Esta compra no tiene una devolución o cancelación pendiente de reembolso.');
+        error.statusCode = 400;
+        throw error;
+      }
 
-    c.detallesCancelacion = JSON.stringify({
-      ...detObj,
-      estadoDinero: 'REEMBOLSADO',
-      cicloDineroCerrado: true,
-      ...(metodoReembolso ? { metodoReembolso } : {}),
-      ...(referencia ? { referenciaReembolso: String(referencia).trim() } : {}),
-      fechaConfirmacionReembolso: new Date().toISOString(),
-      actualizadoEn: new Date().toISOString()
-    });
-    await c.save();
+      const estDineroActual = String(detObj.estadoDinero || '').trim().toUpperCase();
+      if (estDineroActual === 'REEMBOLSADO' || estDineroActual === 'ENTREGA_INMEDIATA') {
+        const error = new Error('El dinero de esta devolución ya fue marcado como recibido.');
+        error.statusCode = 400;
+        throw error;
+      }
+      if (estDineroActual === 'NO_APLICA') {
+        const error = new Error('Esta devolución corresponde a un movimiento sin reembolso monetario.');
+        error.statusCode = 400;
+        throw error;
+      }
+      if (estDineroActual === 'SALDO_A_FAVOR') {
+        const error = new Error('El ciclo financiero de esta devolución ya fue cerrado como saldo a favor.');
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const montoFinal = Math.max(
+        0,
+        roundQty(parseFloat(detObj.montoReembolsado) || parseFloat(detObj.totalRevertidoConIva) || 0)
+      );
+
+      c.detallesCancelacion = JSON.stringify({
+        ...detObj,
+        estadoDinero: 'REEMBOLSADO',
+        montoReembolsado: montoFinal,
+        cicloDineroCerrado: true,
+        ...(metodoReembolso ? { metodoReembolso } : {}),
+        ...(referencia ? { referenciaReembolso: String(referencia).trim() } : {}),
+        fechaConfirmacionReembolso: new Date().toISOString(),
+        actualizadoEn: new Date().toISOString()
+      });
+      await c.save({ transaction: t });
+
+      await t.commit();
+    } catch (err) {
+      try { if (!t.finished) await t.rollback(); } catch (_) {}
+      throw err;
+    }
 
     return this.getById(id);
   }
@@ -1361,4 +1564,5 @@ class CompraService {
   }
 }
 
+CompraService.calcularInversionNetaCompra = calcularInversionNetaCompra;
 module.exports = CompraService;
