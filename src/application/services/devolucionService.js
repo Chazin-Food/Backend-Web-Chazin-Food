@@ -1,6 +1,7 @@
 const { Devolucion, Venta, DetalleVentaProducto, Variante, Product, Cliente, User, sequelize } = require('../../persistence/models');
 const TrazabilidadService = require('./trazabilidadService');
 const { ensureDevolucionSchema, ensureValidationPendingDevolucionOnce } = require('../../infrastructure/utils/dbUtils');
+const { invalidateNamespaces } = require('../../infrastructure/utils/apiCache');
 
 let _devolucionSchemaPromise = null;
 function ensureDevolucionSchemaReady() {
@@ -123,11 +124,20 @@ function calculateSaleEligibility(venta, evalNow = null) {
   const parsedEval = evalNow ? new Date(evalNow) : null;
   const refNow = parsedEval && !isNaN(parsedEval.getTime()) ? parsedEval : new Date();
 
-  const estadoEntrega = String(venta.estadoEntrega || '').toUpperCase();
-  if (estadoEntrega === 'CANCELADO' || String(venta.estadoAprobacion || '').toUpperCase() === 'RECHAZADO') {
+  const estadoEntrega = String(venta.estadoEntrega || '').toUpperCase().trim();
+  const estadoAprobacion = String(venta.estadoAprobacion || '').toUpperCase().trim();
+  if (
+    estadoEntrega === 'CANCELADO' ||
+    estadoEntrega === 'RECHAZADO' ||
+    estadoAprobacion === 'RECHAZADO' ||
+    estadoAprobacion === 'PENDIENTE' ||
+    obsVentaCheck?.wompiAbandonada === true
+  ) {
     return {
       elegible: false,
-      razon: 'No se pueden solicitar devoluciones sobre pedidos cancelados o rechazados.',
+      razon: estadoAprobacion === 'PENDIENTE' || obsVentaCheck?.wompiAbandonada === true
+        ? 'No se pueden solicitar devoluciones sobre pedidos cuyo pago aún no ha sido aprobado.'
+        : 'No se pueden solicitar devoluciones sobre pedidos cancelados o rechazados.',
       horasRestantes: 0,
       diasTranscurridos: 0,
       cumplePlazo: false,
@@ -425,18 +435,7 @@ class DevolucionService {
 
     return (devoluciones || []).map(d => {
       try {
-        const plain = typeof d.get === 'function' ? d.get({ plain: true }) : d;
-        if (plain.cliente) {
-          plain.cliente = formatCliente(plain.cliente);
-        }
-        if (plain.venta && plain.venta.cliente) {
-          plain.venta.cliente = formatCliente(plain.venta.cliente);
-        }
-        plain.productosDevueltos = parseJsonSafe(plain.productosDevueltos, []);
-        plain.codigoDevolucion = `DEV-${String(plain.idDevolucion || plain.id || 0).padStart(4, '0')}`;
-        plain.codigoVenta = plain.venta ? `VEN-${String(plain.venta.idVenta || plain.venta.id || 0).padStart(4, '0')}` : `VEN-${plain.idVenta || ''}`;
-        Object.assign(plain, formatDevolucionRow(d));
-        return plain;
+        return formatDevolucionRow(d);
       } catch (err) {
         console.warn('Error formateando fila de devolución:', err);
         return typeof d.get === 'function' ? d.get({ plain: true }) : d;
@@ -486,16 +485,7 @@ class DevolucionService {
 
     if (!d) return null;
 
-    const plain = d.get({ plain: true });
-    plain.cliente = formatCliente(plain.cliente);
-    if (plain.venta && plain.venta.cliente) {
-      plain.venta.cliente = formatCliente(plain.venta.cliente);
-    }
-    plain.productosDevueltos = parseJsonSafe(plain.productosDevueltos, []);
-    plain.codigoDevolucion = `DEV-${String(plain.idDevolucion).padStart(4, '0')}`;
-    plain.codigoVenta = plain.venta ? `VEN-${String(plain.venta.idVenta).padStart(4, '0')}` : `VEN-${plain.idVenta}`;
     return formatDevolucionRow(d);
-    return plain;
   }
 
   static async getByCliente(idCliente, idUsuario = null) {
@@ -518,7 +508,7 @@ class DevolucionService {
     await ensureDevolucionSchemaReady();
     await ensureValidationPendingDevolucionOnce();
     const devoluciones = await Devolucion.findAll({
-      attributes: ['estado', 'valorDevuelto']
+      attributes: ['estado', 'valorDevuelto', 'tipoResolucion', 'estadoReembolso']
     });
 
     let total = devoluciones.length;
@@ -529,14 +519,17 @@ class DevolucionService {
     let totalValorDevuelto = 0;
 
     for (const d of devoluciones) {
-      const est = String(d.estado || '').toUpperCase();
+      const est = String(d.estado || '').toUpperCase().trim();
+      const estReemb = String(d.estadoReembolso || '').toUpperCase().trim();
+      const isMoney = isDineroResolution(d.tipoResolucion);
+      const countRefund = isMoney && estReemb !== 'NO_VALIDO';
       if (est === 'PENDIENTE') pendientes++;
       else if (est === 'APROBADA') {
         aprobadas++;
-        totalValorDevuelto += Number(d.valorDevuelto || 0);
+        if (countRefund) totalValorDevuelto += Math.max(0, Number(d.valorDevuelto || 0));
       } else if (est === 'COMPLETADA') {
         completadas++;
-        totalValorDevuelto += Number(d.valorDevuelto || 0);
+        if (countRefund) totalValorDevuelto += Math.max(0, Number(d.valorDevuelto || 0));
       } else if (est === 'RECHAZADA') {
         rechazadas++;
       }
@@ -605,8 +598,21 @@ class DevolucionService {
       }
     }
 
-    const eligibility = calculateSaleEligibility(venta);
+    const eligibilityBase = calculateSaleEligibility(venta);
     const plainVenta = venta.get({ plain: true });
+    const devolucionesPrevias = Array.isArray(plainVenta.devoluciones) ? plainVenta.devoluciones : [];
+    const devActiva = devolucionesPrevias.find((d) => {
+      const st = String(d?.estado || '').toUpperCase().trim();
+      return st === 'PENDIENTE' || st === 'APROBADA' || st === 'COMPLETADA';
+    });
+    const eligibility = devActiva
+      ? {
+          ...eligibilityBase,
+          elegible: false,
+          tieneDevolucionActiva: true,
+          razon: `Esta venta ya cuenta con una devolución registrada (DEV-${String(devActiva.idDevolucion || 0).padStart(4, '0')} · ${devActiva.estado}).`
+        }
+      : eligibilityBase;
     const obsVenta = parseJsonSafe(plainVenta.observaciones, {});
     const obsProductos = Array.isArray(obsVenta?.productos) ? obsVenta.productos : [];
 
@@ -649,13 +655,16 @@ class DevolucionService {
       idVenta: venta.idVenta,
       codigoVenta: `VEN-${String(venta.idVenta).padStart(4, '0')}`,
       fechaVenta: venta.fechaVenta,
+      subtotalVenta: Number(venta.subtotal || venta.total || 0),
+      descuentoAplicado: Number(venta.descuentoAplicado || 0),
       totalVenta: Number(venta.total || 0),
       especificacionesPedido: obsVenta?.especificaciones || obsVenta?.nota || '',
       cliente: formatCliente(plainVenta.cliente),
       elegible: eligibility.elegible,
+      tieneDevolucionActiva: Boolean(devActiva),
       politicaInfo: eligibility,
       productos,
-      devolucionesPrevias: plainVenta.devoluciones || []
+      devolucionesPrevias
     };
   }
 
@@ -769,8 +778,10 @@ class DevolucionService {
     }
 
     // Seguridad (AUD-010): validar cada ítem estrictamente contra DetalleVentaProducto y calcular el monto SOLO desde BD
+    // Priorizar emparejamiento exacto por idDetalleVenta (para líneas separadas con misma variante) y evitar duplicados que excedan la cantidad comprada.
     let montoCalculado = 0;
     const detallesVenta = venta.detalles || [];
+    const qtyAcumuladaPorDetalle = new Map();
 
     for (const item of productosParsed) {
       const cant = Math.floor(Number(item.cantidad || 0));
@@ -778,16 +789,23 @@ class DevolucionService {
         throw new Error(`La cantidad a devolver para ${item.nombre || 'el producto'} debe ser un entero mayor a 0.`);
       }
 
-      const detVenta = detallesVenta.find(d =>
-        (item.idDetalleVenta && Number(d.idDetalleVenta) === Number(item.idDetalleVenta)) ||
-        (item.idVariante !== undefined && Number(d.idVariante) === Number(item.idVariante))
-      );
+      let detVenta = null;
+      if (item.idDetalleVenta) {
+        detVenta = detallesVenta.find(d => Number(d.idDetalleVenta) === Number(item.idDetalleVenta)) || null;
+      }
+      if (!detVenta && item.idVariante !== undefined && item.idVariante !== null) {
+        detVenta = detallesVenta.find(d => Number(d.idVariante) === Number(item.idVariante)) || null;
+      }
       if (!detVenta) {
         throw new Error(`El producto "${item.nombre || item.idVariante || ''}" no corresponde a los ítems registrados en la venta.`);
       }
-      if (cant > Number(detVenta.cantidad)) {
-        throw new Error(`La cantidad a devolver (${cant}) excede la cantidad comprada (${detVenta.cantidad}) para el producto.`);
+
+      const detKey = Number(detVenta.idDetalleVenta || detVenta.idVariante || 0);
+      const nuevaCantAcumulada = (qtyAcumuladaPorDetalle.get(detKey) || 0) + cant;
+      if (nuevaCantAcumulada > Number(detVenta.cantidad)) {
+        throw new Error(`La cantidad total a devolver (${nuevaCantAcumulada}) excede la cantidad comprada (${detVenta.cantidad}) para el producto.`);
       }
+      qtyAcumuladaPorDetalle.set(detKey, nuevaCantAcumulada);
 
       const precioUnit = Math.max(0, Number(detVenta.precioUnitario || 0));
       item.cantidad = cant;
@@ -808,8 +826,18 @@ class DevolucionService {
     }
 
     const maxVentaTotal = Math.max(0, Number(venta.total || 0));
+    const grossDetallesTotal = detallesVenta.reduce((sum, d) => {
+      const sub = Number(d.subtotal || 0);
+      return sum + (sub > 0 ? sub : Math.max(0, Number(d.precioUnitario || 0)) * Math.max(0, Number(d.cantidad || 0)));
+    }, 0);
+    const grossBase = Math.max(grossDetallesTotal, Number(venta.subtotal || 0));
+    // Si la venta tuvo descuento (ej. fidelidad VIP o evento), prorratear proporcionalmente
+    // para reembolsar exactamente lo que el cliente pagó por esos productos (nunca más que lo cobrado).
+    const montoEfectivoPagado = (grossBase > 0 && maxVentaTotal < grossBase)
+      ? Math.round((montoCalculado * (maxVentaTotal / grossBase)) * 100) / 100
+      : Math.round(montoCalculado * 100) / 100;
     const finalValorDevuelto = isDineroResolution(resolucionNorm)
-      ? Math.min(maxVentaTotal, Math.round(montoCalculado * 100) / 100)
+      ? Math.min(maxVentaTotal, Math.max(0, Math.round(montoEfectivoPagado)))
       : 0;
 
     const datosReembolsoObj = validateAndNormalizeDatosReembolso(data.datosReembolso, resolucionNorm, currentUser);
@@ -843,6 +871,7 @@ class DevolucionService {
       console.warn('Advertencia al registrar trazabilidad de devolución:', err.message);
     }
 
+    invalidateNamespaces(['devoluciones', 'ventas', 'dashboard']);
     return this.getById(nuevaDevolucion.idDevolucion);
   }
 
@@ -914,12 +943,15 @@ class DevolucionService {
         }));
 
     const detallesReemplazo = sourceItems.map((item) => {
-      const detOrig = (plainVenta.detalles || []).find(
-        (d) =>
-          (item.idDetalleVenta && Number(d.idDetalleVenta) === Number(item.idDetalleVenta)) ||
-          (item.idVariante && Number(d.idVariante) === Number(item.idVariante)) ||
-          (item.idProducto && Number(d.variante?.idProducto) === Number(item.idProducto))
-      );
+      const detOrig = (item.idDetalleVenta
+        ? (plainVenta.detalles || []).find((d) => Number(d.idDetalleVenta) === Number(item.idDetalleVenta))
+        : null)
+        || (item.idVariante
+          ? (plainVenta.detalles || []).find((d) => Number(d.idVariante) === Number(item.idVariante))
+          : null)
+        || (item.idProducto
+          ? (plainVenta.detalles || []).find((d) => Number(d.variante?.idProducto) === Number(item.idProducto))
+          : null);
       const obsMatch = obsProductos.find(
         (p) =>
           (item.idVariante && Number(p.idVariante) === Number(item.idVariante)) ||
@@ -1047,13 +1079,14 @@ class DevolucionService {
       especificacionesReposicion
     } = updateData;
 
-    const estadoNorm = String(estado || '').toUpperCase().trim();
-    if (!POLICIES.ESTADOS.includes(estadoNorm)) {
-      throw new Error(`Estado inválido. Valores permitidos: ${POLICIES.ESTADOS.join(', ')}.`);
-    }
+    const currentEstado = String(devolucion.estado || 'PENDIENTE').toUpperCase().trim();
+    const currentEstadoReembolso = String(devolucion.estadoReembolso || '').toUpperCase().trim();
 
-    if (estadoNorm === 'RECHAZADA' && !motivoRechazo) {
-      throw new Error('Debe especificar el motivo del rechazo de la devolución.');
+    if (currentEstado === 'COMPLETADA') {
+      throw new Error('Esta devolución ya fue completada y cerrada; no admite nuevas modificaciones.');
+    }
+    if (currentEstado === 'RECHAZADA') {
+      throw new Error('Esta devolución ya fue rechazada; para corregir datos o volver a solicitar debe crearse una nueva solicitud.');
     }
 
     let estadoReembolsoNorm = undefined;
@@ -1067,22 +1100,105 @@ class DevolucionService {
       }
     }
 
+    let resolucionFinal = devolucion.tipoResolucion;
+    if (tipoResolucion !== undefined && tipoResolucion !== null && String(tipoResolucion).trim() !== '') {
+      const candidateRes = String(tipoResolucion).trim();
+      const esResValida = POLICIES.RESOLUCIONES.some((r) => r.toLowerCase() === candidateRes.toLowerCase());
+      if (!esResValida) {
+        throw new Error(`Tipo de resolución inválido. Opciones válidas: ${POLICIES.RESOLUCIONES.join(', ')}.`);
+      }
+      resolucionFinal = candidateRes;
+    }
+
+    // Permitir actualizaciones enfocadas al estado del reembolso sin enviar explícitamente `estado`:
+    // Si una devolución SOLO de dinero en PENDIENTE recibe estadoReembolso = NO_VALIDO, pasa a RECHAZADA
+    // para que el cliente pueda corregir sus datos bancarios y enviar una nueva solicitud sin bloqueo.
+    let estadoNorm = String(estado || '').toUpperCase().trim();
+    if (!estadoNorm) {
+      if (
+        estadoReembolsoNorm === 'NO_VALIDO' &&
+        currentEstado === 'PENDIENTE' &&
+        isDineroResolution(resolucionFinal) &&
+        !isCambioProductoResolution(resolucionFinal)
+      ) {
+        estadoNorm = 'RECHAZADA';
+      } else {
+        estadoNorm = currentEstado;
+      }
+    }
+
+    if (!POLICIES.ESTADOS.includes(estadoNorm)) {
+      throw new Error(`Estado inválido. Valores permitidos: ${POLICIES.ESTADOS.join(', ')}.`);
+    }
+
+    // Reglas estrictas de máquina de estados
+    if (currentEstado === 'PENDIENTE' && estadoNorm === 'COMPLETADA') {
+      throw new Error('Debe aprobar la devolución antes de marcarla como completada.');
+    }
+    if (currentEstado === 'APROBADA' && estadoNorm === 'PENDIENTE') {
+      throw new Error('No es posible regresar una devolución aprobada a estado PENDIENTE.');
+    }
+    if (currentEstado === 'APROBADA' && estadoNorm === 'RECHAZADA') {
+      if (devolucion.idVentaReemplazo) {
+        throw new Error(`No es posible rechazar esta devolución porque ya se generó la orden de reposición ${devolucion.codigoVentaReemplazo || `#${devolucion.idVentaReemplazo}`}.`);
+      }
+      if (currentEstadoReembolso === 'REALIZADO') {
+        throw new Error('No es posible rechazar una devolución cuyo reembolso ya fue confirmado como REALIZADO.');
+      }
+    }
+
+    if (estadoNorm === 'RECHAZADA' && !String(motivoRechazo || '').trim()) {
+      throw new Error('Debe especificar el motivo del rechazo de la devolución.');
+    }
+
+    const nextEstadoReembolso = estadoReembolsoNorm
+      || (isDineroResolution(resolucionFinal) ? (currentEstadoReembolso || 'PENDIENTE') : null);
+
+    if (estadoNorm === 'COMPLETADA' && isDineroResolution(resolucionFinal)) {
+      if (nextEstadoReembolso === 'NO_VALIDO' && !isCambioProductoResolution(resolucionFinal)) {
+        throw new Error('No puedes completar una devolución de dinero cuyo reembolso fue marcado como NO_VALIDO; recházala o confirma primero un reembolso válido.');
+      }
+      if (nextEstadoReembolso === 'PENDIENTE') {
+        throw new Error('Antes de marcar como COMPLETADA una devolución con reembolso de dinero, debes confirmar que el reembolso fue REALIZADO.');
+      }
+    }
+
+    if (valorDevuelto !== undefined && valorDevuelto !== null && valorDevuelto !== '') {
+      const parsedVal = Number(valorDevuelto);
+      if (!Number.isFinite(parsedVal) || parsedVal < 0) {
+        throw new Error('El valor devuelto debe ser un monto numérico mayor o igual a 0.');
+      }
+      if (!isDineroResolution(resolucionFinal) && parsedVal > 0) {
+        throw new Error('Una devolución de solo cambio de producto no puede tener valor monetario devuelto mayor a $0.');
+      }
+      const maxVenta = devolucion.venta ? Math.max(0, Number(devolucion.venta.total || 0)) : null;
+      if (maxVenta !== null && parsedVal > maxVenta) {
+        throw new Error(`El valor devuelto ($${parsedVal.toLocaleString('es-CO')}) no puede superar el total pagado de la venta ($${maxVenta.toLocaleString('es-CO')}).`);
+      }
+      devolucion.valorDevuelto = Math.round(parsedVal * 100) / 100;
+    }
+
     devolucion.estado = estadoNorm;
+    devolucion.tipoResolucion = resolucionFinal;
     devolucion.fechaResolucion = new Date();
     devolucion.usuarioResolucionId = currentUser?.idUsuario || null;
 
-    if (motivoRechazo !== undefined) devolucion.motivoRechazo = motivoRechazo;
-    if (accionRealizada !== undefined) devolucion.accionRealizada = accionRealizada;
-    if (valorDevuelto !== undefined) devolucion.valorDevuelto = Number(valorDevuelto);
-    if (tipoResolucion !== undefined) devolucion.tipoResolucion = tipoResolucion;
-    if (estadoReembolsoNorm !== undefined) devolucion.estadoReembolso = estadoReembolsoNorm;
+    if (!isDineroResolution(resolucionFinal)) {
+      devolucion.valorDevuelto = 0;
+      devolucion.estadoReembolso = null;
+    }
+
+    if (motivoRechazo !== undefined) devolucion.motivoRechazo = String(motivoRechazo || '').trim() || null;
+    if (accionRealizada !== undefined) devolucion.accionRealizada = String(accionRealizada || '').trim() || null;
+    if (estadoReembolsoNorm !== undefined && isDineroResolution(resolucionFinal)) {
+      devolucion.estadoReembolso = estadoReembolsoNorm;
+    }
     if (referenciaReembolso !== undefined) devolucion.referenciaReembolso = String(referenciaReembolso || '').trim() || null;
 
-    if (estadoNorm === 'RECHAZADA' && isDineroResolution(devolucion.tipoResolucion) && devolucion.estadoReembolso !== 'REALIZADO' && !estadoReembolsoNorm) {
+    if (estadoNorm === 'RECHAZADA' && isDineroResolution(resolucionFinal) && devolucion.estadoReembolso !== 'REALIZADO' && !estadoReembolsoNorm) {
       devolucion.estadoReembolso = 'NO_VALIDO';
     }
 
-    const resolucionFinal = devolucion.tipoResolucion;
     if ((estadoNorm === 'APROBADA' || estadoNorm === 'COMPLETADA') && isCambioProductoResolution(resolucionFinal) && !devolucion.idVentaReemplazo) {
       const { ordenReemplazo, deliveryCtx, codigoDev } = await this._crearOrdenReemplazoParaDevolucion(
         devolucion,
@@ -1109,6 +1225,7 @@ class DevolucionService {
     }
 
     await devolucion.save();
+    invalidateNamespaces(['devoluciones', 'ventas', 'dashboard', 'produccion', 'insumos', 'productos']);
 
     // Registrar en trazabilidad
     try {

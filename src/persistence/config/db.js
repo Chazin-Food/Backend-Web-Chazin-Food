@@ -29,6 +29,7 @@ const sequelize = new Sequelize(
     host: dbHost,
     port: dbPort,
     dialect: 'mysql',
+    timezone: '+00:00',
     dialectOptions: {
       connectTimeout: 20000,
       ...(enableSSL ? {

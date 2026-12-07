@@ -4,6 +4,7 @@ const {
   computeInsumoStockBreakdown,
   isInsumoNoStockControl
 } = require('../../infrastructure/utils/stockFefoUtils');
+const { sanitizeChazinBrandName } = require('../../infrastructure/utils/brandAndDrinkUtils');
 const {
   ensureDevolucionSchema,
   ensureZanahoriaInsumoRealOnce,
@@ -50,6 +51,41 @@ function parseDateRange(filtro = {}) {
   };
 }
 
+function buildDateRangeWhere(startDate, endDate, OpObj = Op) {
+  const cond = {};
+  if (startDate instanceof Date && !isNaN(startDate.getTime())) {
+    cond[OpObj.gte] = startDate;
+  }
+  if (endDate instanceof Date && !isNaN(endDate.getTime())) {
+    cond[OpObj.lt] = new Date(endDate.getTime() + 1);
+  }
+  return Object.getOwnPropertySymbols(cond).length > 0 ? cond : null;
+}
+
+function parseObsJsonSafe(observaciones) {
+  if (!observaciones) return {};
+  if (typeof observaciones === 'object' && !Array.isArray(observaciones)) return observaciones;
+  if (typeof observaciones === 'string' && observaciones.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(observaciones);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+  return {};
+}
+
+function isUnpaidWompiIntentionSafe(v) {
+  try {
+    const VentaService = require('./ventaService');
+    if (VentaService && typeof VentaService.isUnpaidWompiIntention === 'function') {
+      return VentaService.isUnpaidWompiIntention(v);
+    }
+  } catch (_) {}
+  return false;
+}
+
 function isValidCompletedOrApprovedSale(v) {
   if (!v) return false;
   const entrega = String(v.estadoEntrega || '').toUpperCase().trim();
@@ -60,7 +96,91 @@ function isValidCompletedOrApprovedSale(v) {
     const rawObs = typeof v.observaciones === 'string' ? v.observaciones : JSON.stringify(v.observaciones);
     if (rawObs.includes('"esDevolucion":true') || rawObs.includes('"wompiAbandonada":true')) return false;
   }
+  if (isUnpaidWompiIntentionSafe(v)) return false;
   return true;
+}
+
+function isValidPurchaseForDashboard(c) {
+  if (!c) return false;
+  const st = String(c.estado || '').toUpperCase().trim();
+  return st !== 'CANCELADA' && st !== 'ANULADA';
+}
+
+function getPurchaseNetAmount(c) {
+  if (!isValidPurchaseForDashboard(c)) return 0;
+  const rawTotal = c.total !== undefined && c.total !== null && c.total !== ''
+    ? c.total
+    : c.subtotal;
+  const totalCompra = Math.max(0, parseFloat(rawTotal || 0) || 0);
+  const st = String(c.estado || '').toUpperCase().trim();
+  if (st === 'DEVUELTA_PARCIAL' && c.detallesCancelacion) {
+    let dc = null;
+    try {
+      dc = typeof c.detallesCancelacion === 'string' && (c.detallesCancelacion.startsWith('{') || c.detallesCancelacion.startsWith('['))
+        ? JSON.parse(c.detallesCancelacion)
+        : c.detallesCancelacion;
+    } catch (_) {
+      dc = null;
+    }
+    const dcObj = dc && !Array.isArray(dc) && typeof dc === 'object' ? dc : null;
+    if (dcObj) {
+      const estDinero = String(dcObj.estadoDinero || '').toUpperCase().trim();
+      const montoReemb = parseFloat(dcObj.montoReembolsado || 0) || 0;
+      const descReemb = estDinero !== 'NO_APLICA' ? montoReemb : 0;
+      return Math.max(0, totalCompra - descReemb);
+    }
+  }
+  return totalCompra;
+}
+
+function isOnlineOrDomicilioSale(v) {
+  if (!v) return false;
+  const obs = parseObsJsonSafe(v.observaciones);
+  const origenRaw = String(v.origen || obs.origen || '').toUpperCase().trim();
+  if (origenRaw === 'ONLINE') return true;
+  if (origenRaw === 'PUNTO_FISICO' || origenRaw === 'POS' || origenRaw === 'PUNTO_DE_VENTA') return false;
+  const tipoVentaRaw = String(v.tipoVenta || '').toUpperCase().trim();
+  const tipoEntregaRaw = String(obs.tipoEntrega || v.tipoEntrega || '').toLowerCase().trim();
+  return tipoVentaRaw === 'DOMICILIO' || tipoVentaRaw.includes('ONLINE') || tipoEntregaRaw.includes('domicilio');
+}
+
+function normalizeProductKey(name = '') {
+  return String(name || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanPopularProductName(rawName) {
+  if (!rawName) return null;
+  const trimmed = String(rawName).trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('__SISTEMA') ||
+    trimmed === 'Producto' ||
+    trimmed === 'Pedido de Venta' ||
+    trimmed === 'Producto General' ||
+    trimmed.startsWith('Producto #')
+  ) {
+    return null;
+  }
+  const nombreLimpio = sanitizeChazinBrandName(trimmed)
+    .replace(/\s*\(.*?\)/g, '')
+    .replace(/\s*-\s*base/i, '')
+    .trim();
+  if (
+    !nombreLimpio ||
+    nombreLimpio.startsWith('__SISTEMA') ||
+    nombreLimpio === 'Producto' ||
+    nombreLimpio === 'Pedido de Venta' ||
+    nombreLimpio === 'Producto General' ||
+    nombreLimpio.startsWith('Producto #')
+  ) {
+    return null;
+  }
+  return nombreLimpio;
 }
 
 function buildRefundMapByVenta(devoluciones = []) {
@@ -72,6 +192,8 @@ function buildRefundMapByVenta(devoluciones = []) {
     if (est !== 'APROBADA' && est !== 'COMPLETADA') continue;
     const tipo = String(d?.tipoResolucion || '').toLowerCase();
     if (!tipo.includes('dinero')) continue;
+    const estReemb = String(d?.estadoReembolso || '').toUpperCase().trim();
+    if (estReemb === 'NO_VALIDO') continue;
     const val = Math.max(0, parseFloat(d?.valorDevuelto || 0));
     if (val <= 0) continue;
     map.set(vid, (map.get(vid) || 0) + val);
@@ -189,18 +311,18 @@ class DashboardService {
 
       const [todasVentas, todasDevoluciones, todasCompras, rawClientes, usuariosTotal, usuariosActivos, criticosList, productosTotal] = await Promise.all([
         Venta.findAll({
-          attributes: ['idVenta', 'idCliente', 'fechaVenta', 'total', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
+          attributes: ['idVenta', 'idCliente', 'fechaVenta', 'total', 'tipoVenta', 'origen', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
           raw: true
         }).catch(() => []),
         Devolucion && typeof Devolucion.findAll === 'function'
           ? Devolucion.findAll({
               where: { estado: { [Op.in]: ['APROBADA', 'COMPLETADA'] } },
-              attributes: ['idDevolucion', 'idVenta', 'tipoResolucion', 'valorDevuelto', 'estado'],
+              attributes: ['idDevolucion', 'idVenta', 'tipoResolucion', 'valorDevuelto', 'estado', 'estadoReembolso'],
               raw: true
             }).catch(() => [])
           : Promise.resolve([]),
         Compra.findAll({
-          attributes: ['fechaCompra', 'total', 'estado'],
+          attributes: ['fechaCompra', 'total', 'subtotal', 'estado', 'detallesCancelacion'],
           raw: true
         }).catch(() => []),
         Cliente.findAll({
@@ -255,11 +377,39 @@ class DashboardService {
       const pedidosTotal = pedidosPeriodo.length;
       const ticketPromedio = pedidosTotal > 0 ? Math.round(totalVentasPeriodo / pedidosTotal) : 0;
 
-      // Compras válidas del período y margen operativo real (sobre ingresos netos descontando reembolsos)
-      const comprasValidas = (Array.isArray(todasCompras) ? todasCompras : []).filter((c) => {
-        const st = String(c?.estado || '').toUpperCase().trim();
-        return st !== 'CANCELADA' && st !== 'ANULADA';
-      });
+      // Distribución exacta por canal sobre TODAS las ventas válidas del período (ingresos netos tras reembolsos)
+      let puntoFisicoPedidos = 0;
+      let puntoFisicoIngresos = 0;
+      let onlineDomicilioPedidos = 0;
+      let onlineDomicilioIngresos = 0;
+      for (const v of pedidosPeriodo) {
+        const net = getSaleNetAmount(v, refundMap);
+        if (isOnlineOrDomicilioSale(v)) {
+          onlineDomicilioPedidos += 1;
+          onlineDomicilioIngresos += net;
+        } else {
+          puntoFisicoPedidos += 1;
+          puntoFisicoIngresos += net;
+        }
+      }
+      const onlinePct = pedidosTotal > 0 ? Math.round((onlineDomicilioPedidos / pedidosTotal) * 100) : 0;
+      const fisicoPct = pedidosTotal > 0 ? (100 - onlinePct) : 0;
+      const canalesPedidos = {
+        totalPedidos: pedidosTotal,
+        puntoFisico: {
+          pedidos: puntoFisicoPedidos,
+          ingresos: Math.round(puntoFisicoIngresos),
+          porcentaje: puntoFisicoPedidos > 0 ? fisicoPct : 0
+        },
+        onlineDomicilio: {
+          pedidos: onlineDomicilioPedidos,
+          ingresos: Math.round(onlineDomicilioIngresos),
+          porcentaje: onlineDomicilioPedidos > 0 ? onlinePct : 0
+        }
+      };
+
+      // Compras válidas del período y margen operativo real (alineado con CompraService: descuenta DEVUELTA_PARCIAL)
+      const comprasValidas = (Array.isArray(todasCompras) ? todasCompras : []).filter(isValidPurchaseForDashboard);
       const comprasPeriodo = (startDate || endDate)
         ? comprasValidas.filter((c) => {
             if (!c.fechaCompra) return false;
@@ -268,7 +418,7 @@ class DashboardService {
             return (!startDate || d >= startDate) && (!endDate || d <= endDate);
           })
         : comprasValidas;
-      const totalComprasPeriodo = comprasPeriodo.reduce((sum, c) => sum + parseFloat(c.total || 0), 0);
+      const totalComprasPeriodo = comprasPeriodo.reduce((sum, c) => sum + getPurchaseNetAmount(c), 0);
       const utilidadBrutaPeriodo = Math.round(totalVentasPeriodo - totalComprasPeriodo);
       const margenOperativoPct = totalVentasPeriodo > 0
         ? parseFloat((((totalVentasPeriodo - totalComprasPeriodo) / totalVentasPeriodo) * 100).toFixed(1))
@@ -339,6 +489,23 @@ class DashboardService {
         const startIso = getColombiaDateISO(startDate);
         const spanDays = Math.max(1, (diffCalendarDaysColombia(effectiveEndISO, startIso) ?? 0) + 1);
         frecuenciaVentas = parseFloat((pedidosTotal / spanDays).toFixed(1));
+      } else if (startDate && !endDate) {
+        const startIso = getColombiaDateISO(startDate);
+        const spanDays = Math.max(1, (diffCalendarDaysColombia(todayISO, startIso) ?? 0) + 1);
+        frecuenciaVentas = parseFloat((pedidosTotal / spanDays).toFixed(1));
+      } else if (!startDate && endDate) {
+        const endIso = getColombiaDateISO(endDate);
+        const effectiveEndISO = endIso > todayISO ? todayISO : endIso;
+        let earliestMs = Infinity;
+        for (const v of pedidosPeriodo) {
+          if (!v.fechaVenta) continue;
+          const t = new Date(v.fechaVenta).getTime();
+          if (!isNaN(t) && t < earliestMs) earliestMs = t;
+        }
+        const spanDays = isFinite(earliestMs)
+          ? Math.max(1, (diffCalendarDaysColombia(effectiveEndISO, getColombiaDateISO(earliestMs)) ?? 0) + 1)
+          : 1;
+        frecuenciaVentas = parseFloat((pedidosTotal / spanDays).toFixed(1));
       } else {
         // 'todos': días desde la primera venta registrada hasta hoy en Colombia
         let earliestMs = Infinity;
@@ -373,6 +540,7 @@ class DashboardService {
         comprasPeriodo: Math.round(totalComprasPeriodo),
         utilidadBrutaPeriodo,
         margenOperativoPct,
+        canalesPedidos,
         clientesTotal,
         clientesActivos: clientesActivos ?? clientesTotal,
         usuariosTotal,
@@ -400,6 +568,11 @@ class DashboardService {
         clientesVariacion: 0,
         productosTotal: 0,
         insumosBajoStock: 0,
+        canalesPedidos: {
+          totalPedidos: 0,
+          puntoFisico: { pedidos: 0, ingresos: 0, porcentaje: 0 },
+          onlineDomicilio: { pedidos: 0, ingresos: 0, porcentaje: 0 }
+        },
         divisa: "COP"
       };
     }
@@ -421,26 +594,32 @@ class DashboardService {
       const devolucionesConfirmadas = (Devolucion && typeof Devolucion.findAll === 'function')
         ? await Devolucion.findAll({
             where: { estado: { [Op.in]: ['APROBADA', 'COMPLETADA'] } },
-            attributes: ['idVenta', 'tipoResolucion', 'valorDevuelto', 'estado'],
+            attributes: ['idVenta', 'tipoResolucion', 'valorDevuelto', 'estado', 'estadoReembolso'],
             raw: true
           }).catch(() => [])
         : [];
       const refundMap = buildRefundMapByVenta(devolucionesConfirmadas);
 
       if (periodo === 'todos' || periodo === 'historico' || periodo === 'all') {
-        const [ventasAllRaw, comprasAll] = await Promise.all([
+        const [ventasAllRaw, comprasAllRaw] = await Promise.all([
           Venta.findAll({
-            where: { estadoEntrega: { [Op.ne]: 'CANCELADO' } },
-            attributes: ['idVenta', 'fechaVenta', 'total', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
+            where: { estadoEntrega: { [Op.notIn]: ['CANCELADO', 'RECHAZADO'] } },
+            attributes: ['idVenta', 'fechaVenta', 'total', 'tipoVenta', 'origen', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
             raw: true
           }).catch(() => []),
           Compra.findAll({
-            where: { estado: { [Op.ne]: 'CANCELADA' } },
-            attributes: ['fechaCompra', 'total', 'subtotal'],
+            where: {
+              [Op.or]: [
+                { estado: null },
+                { estado: { [Op.notIn]: ['CANCELADA', 'ANULADA'] } }
+              ]
+            },
+            attributes: ['fechaCompra', 'total', 'subtotal', 'estado', 'detallesCancelacion'],
             raw: true
           }).catch(() => [])
         ]);
         const ventasAll = ventasAllRaw.filter(isValidCompletedOrApprovedSale);
+        const comprasAll = comprasAllRaw.filter(isValidPurchaseForDashboard);
 
         const yearMap = new Map();
         for (let y = currentYear - 2; y <= currentYear; y++) {
@@ -451,23 +630,130 @@ class DashboardService {
           if (!v.fechaVenta) return;
           const y = getColombiaYear(v.fechaVenta);
           if (!yearMap.has(y)) yearMap.set(y, { mes: String(y), ventas: 0, compras: 0 });
-          yearMap.get(y).ventas += Math.round(getSaleNetAmount(v, refundMap));
+          yearMap.get(y).ventas += getSaleNetAmount(v, refundMap);
         });
 
         comprasAll.forEach(c => {
           if (!c.fechaCompra) return;
           const y = getColombiaYear(c.fechaCompra);
           if (!yearMap.has(y)) yearMap.set(y, { mes: String(y), ventas: 0, compras: 0 });
-          yearMap.get(y).compras += Math.round(parseFloat(c.total || c.subtotal || 0));
+          yearMap.get(y).compras += getPurchaseNetAmount(c);
         });
 
         return Array.from(yearMap.entries())
           .sort(([a], [b]) => a - b)
-          .map(([_, val]) => val);
+          .map(([_, val]) => ({
+            mes: val.mes,
+            ventas: Math.round(val.ventas),
+            compras: Math.round(val.compras)
+          }));
       }
 
       const buckets = [];
       let exclusiveUpperBounds = false;
+      let prefetchedVentasRange = null;
+      let prefetchedComprasRange = null;
+
+      const buildCustomSpanBuckets = (safeStartIso, safeEndIso) => {
+        const spanDays = Math.max(1, (diffCalendarDaysColombia(safeEndIso, safeStartIso) ?? 0) + 1);
+        if (spanDays === 1) {
+          exclusiveUpperBounds = true;
+          const horas = [
+            { label: "08:00", startHour: 0, endHour: 8 },
+            { label: "12:00", startHour: 8, endHour: 12 },
+            { label: "15:00", startHour: 12, endHour: 15 },
+            { label: "18:00", startHour: 15, endHour: 18 },
+            { label: "21:00", startHour: 18, endHour: 21 },
+            { label: "23:59", startHour: 21, endHour: 24 }
+          ];
+          for (const h of horas) {
+            const start = new Date(`${safeStartIso}T${pad2(h.startHour)}:00:00.000${COLOMBIA_OFFSET}`);
+            const end = h.endHour === 24
+              ? colombiaEndOfDay(safeStartIso)
+              : new Date(`${safeStartIso}T${pad2(h.endHour)}:00:00.000${COLOMBIA_OFFSET}`);
+            buckets.push({ mes: h.label, startMs: start.getTime(), endMs: end.getTime(), ventas: 0, compras: 0 });
+          }
+        } else if (spanDays <= 31) {
+          for (let i = 0; i < spanDays; i++) {
+            const dIso = addDaysColombiaISO(safeStartIso, i);
+            const start = colombiaStartOfDay(dIso);
+            const end = colombiaEndOfDay(dIso);
+            const dParts = getColombiaParts(start);
+            buckets.push({
+              mes: `${pad2(dParts.day)}/${pad2(dParts.month)}`,
+              startMs: start.getTime(),
+              endMs: end.getTime(),
+              ventas: 0,
+              compras: 0
+            });
+          }
+        } else if (spanDays <= 180) {
+          for (let offset = 0; offset < spanDays; offset += 7) {
+            const chunkStartIso = addDaysColombiaISO(safeStartIso, offset);
+            const chunkEndOffset = Math.min(spanDays - 1, offset + 6);
+            const chunkEndIso = addDaysColombiaISO(safeStartIso, chunkEndOffset);
+            const sp = getColombiaParts(colombiaStartOfDay(chunkStartIso));
+            const ep = getColombiaParts(colombiaEndOfDay(chunkEndIso));
+            buckets.push({
+              mes: `${pad2(sp.day)}/${pad2(sp.month)}-${pad2(ep.day)}/${pad2(ep.month)}`,
+              startMs: colombiaStartOfDay(chunkStartIso).getTime(),
+              endMs: colombiaEndOfDay(chunkEndIso).getTime(),
+              ventas: 0,
+              compras: 0
+            });
+          }
+        } else {
+          const sp = getColombiaParts(colombiaStartOfDay(safeStartIso));
+          const ep = getColombiaParts(colombiaEndOfDay(safeEndIso));
+          let curY = sp.year;
+          let curM = sp.month;
+          while (curY < ep.year || (curY === ep.year && curM <= ep.month)) {
+            const { startMs, endMs } = monthRangeMs(curY, curM);
+            buckets.push({
+              mes: `${mesesNombres[curM - 1]} ${String(curY).slice(-2)}`,
+              startMs: Math.max(startMs, colombiaStartOfDay(safeStartIso).getTime()),
+              endMs: Math.min(endMs, colombiaEndOfDay(safeEndIso).getTime()),
+              ventas: 0,
+              compras: 0
+            });
+            const nextMY = shiftMonthYear(curY, curM, 1);
+            curY = nextMY.year;
+            curM = nextMY.month;
+          }
+        }
+      };
+
+      const fetchRangeRecords = async (startDateBound, endDateBound) => {
+        const fechaVentaCond = buildDateRangeWhere(startDateBound, endDateBound, Op);
+        const fechaCompraCond = buildDateRangeWhere(startDateBound, endDateBound, Op);
+        const ventaWhere = {
+          estadoEntrega: { [Op.notIn]: ['CANCELADO', 'RECHAZADO'] },
+          ...(fechaVentaCond ? { fechaVenta: fechaVentaCond } : {})
+        };
+        const compraWhere = {
+          [Op.or]: [
+            { estado: null },
+            { estado: { [Op.notIn]: ['CANCELADA', 'ANULADA'] } }
+          ],
+          ...(fechaCompraCond ? { fechaCompra: fechaCompraCond } : {})
+        };
+        const [vRaw, cRaw] = await Promise.all([
+          Venta.findAll({
+            where: ventaWhere,
+            attributes: ['idVenta', 'fechaVenta', 'total', 'tipoVenta', 'origen', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
+            raw: true
+          }).catch(() => []),
+          Compra.findAll({
+            where: compraWhere,
+            attributes: ['fechaCompra', 'total', 'subtotal', 'estado', 'detallesCancelacion'],
+            raw: true
+          }).catch(() => [])
+        ]);
+        return {
+          ventas: vRaw.filter(isValidCompletedOrApprovedSale),
+          compras: cRaw.filter(isValidPurchaseForDashboard)
+        };
+      };
 
       if (periodo === 'hoy') {
         exclusiveUpperBounds = true;
@@ -541,77 +827,39 @@ class DashboardService {
           buckets.push({ mes: mesesNombres[my.month - 1], startMs, endMs, ventas: 0, compras: 0 });
         }
       } else if (periodo === 'personalizado' && (customStart || customEnd)) {
-        const startIso = customStart ? getColombiaDateISO(customStart) : addDaysColombiaISO(getColombiaDateISO(customEnd), -6);
         const endIso = customEnd ? getColombiaDateISO(customEnd) : todayISO;
+        let startIso;
+        if (customStart) {
+          startIso = getColombiaDateISO(customStart);
+        } else {
+          // Solo se seleccionó "Hasta": consultar registros <= customEnd y abrir desde la fecha real más antigua
+          // para que la gráfica cuadre 100% con getStats (sin recortar arbitrariamente a 7 días).
+          const fetched = await fetchRangeRecords(null, customEnd);
+          const maxEndMs = customEnd.getTime();
+          prefetchedVentasRange = fetched.ventas.filter((v) => {
+            const t = v.fechaVenta ? new Date(v.fechaVenta).getTime() : NaN;
+            return !isNaN(t) && t <= maxEndMs;
+          });
+          prefetchedComprasRange = fetched.compras.filter((c) => {
+            const t = c.fechaCompra ? new Date(c.fechaCompra).getTime() : NaN;
+            return !isNaN(t) && t <= maxEndMs;
+          });
+          let earliestMs = Infinity;
+          for (const v of prefetchedVentasRange) {
+            const t = new Date(v.fechaVenta).getTime();
+            if (!isNaN(t) && t < earliestMs) earliestMs = t;
+          }
+          for (const c of prefetchedComprasRange) {
+            const t = new Date(c.fechaCompra).getTime();
+            if (!isNaN(t) && t < earliestMs) earliestMs = t;
+          }
+          startIso = isFinite(earliestMs)
+            ? getColombiaDateISO(earliestMs)
+            : addDaysColombiaISO(endIso, -6);
+        }
         const safeStartIso = startIso <= endIso ? startIso : endIso;
         const safeEndIso = startIso <= endIso ? endIso : startIso;
-        const spanDays = Math.max(1, (diffCalendarDaysColombia(safeEndIso, safeStartIso) ?? 0) + 1);
-
-        if (spanDays === 1) {
-          exclusiveUpperBounds = true;
-          const horas = [
-            { label: "08:00", startHour: 0, endHour: 8 },
-            { label: "12:00", startHour: 8, endHour: 12 },
-            { label: "15:00", startHour: 12, endHour: 15 },
-            { label: "18:00", startHour: 15, endHour: 18 },
-            { label: "21:00", startHour: 18, endHour: 21 },
-            { label: "23:59", startHour: 21, endHour: 24 }
-          ];
-          for (const h of horas) {
-            const start = new Date(`${safeStartIso}T${pad2(h.startHour)}:00:00.000${COLOMBIA_OFFSET}`);
-            const end = h.endHour === 24
-              ? colombiaEndOfDay(safeStartIso)
-              : new Date(`${safeStartIso}T${pad2(h.endHour)}:00:00.000${COLOMBIA_OFFSET}`);
-            buckets.push({ mes: h.label, startMs: start.getTime(), endMs: end.getTime(), ventas: 0, compras: 0 });
-          }
-        } else if (spanDays <= 31) {
-          for (let i = 0; i < spanDays; i++) {
-            const dIso = addDaysColombiaISO(safeStartIso, i);
-            const start = colombiaStartOfDay(dIso);
-            const end = colombiaEndOfDay(dIso);
-            const dParts = getColombiaParts(start);
-            buckets.push({
-              mes: `${pad2(dParts.day)}/${pad2(dParts.month)}`,
-              startMs: start.getTime(),
-              endMs: end.getTime(),
-              ventas: 0,
-              compras: 0
-            });
-          }
-        } else if (spanDays <= 180) {
-          for (let offset = 0; offset < spanDays; offset += 7) {
-            const chunkStartIso = addDaysColombiaISO(safeStartIso, offset);
-            const chunkEndOffset = Math.min(spanDays - 1, offset + 6);
-            const chunkEndIso = addDaysColombiaISO(safeStartIso, chunkEndOffset);
-            const sp = getColombiaParts(colombiaStartOfDay(chunkStartIso));
-            const ep = getColombiaParts(colombiaEndOfDay(chunkEndIso));
-            buckets.push({
-              mes: `${pad2(sp.day)}/${pad2(sp.month)}-${pad2(ep.day)}/${pad2(ep.month)}`,
-              startMs: colombiaStartOfDay(chunkStartIso).getTime(),
-              endMs: colombiaEndOfDay(chunkEndIso).getTime(),
-              ventas: 0,
-              compras: 0
-            });
-          }
-        } else {
-          const sp = getColombiaParts(colombiaStartOfDay(safeStartIso));
-          const ep = getColombiaParts(colombiaEndOfDay(safeEndIso));
-          let curY = sp.year;
-          let curM = sp.month;
-          while (curY < ep.year || (curY === ep.year && curM <= ep.month)) {
-            const { startMs, endMs } = monthRangeMs(curY, curM);
-            buckets.push({
-              mes: `${mesesNombres[curM - 1]} ${String(curY).slice(-2)}`,
-              startMs: Math.max(startMs, colombiaStartOfDay(safeStartIso).getTime()),
-              endMs: Math.min(endMs, colombiaEndOfDay(safeEndIso).getTime()),
-              ventas: 0,
-              compras: 0
-            });
-            const nextMY = shiftMonthYear(curY, curM, 1);
-            curY = nextMY.year;
-            curM = nextMY.month;
-          }
-        }
+        buildCustomSpanBuckets(safeStartIso, safeEndIso);
       } else {
         const chartYear = (periodo === 'ano_anterior' || periodo === 'año anterior' || periodo === 'ano anterior')
           ? (year - 1)
@@ -624,28 +872,15 @@ class DashboardService {
 
       if (buckets.length === 0) return [];
 
-      const rangeStart = new Date(buckets[0].startMs);
-      const rangeEnd = new Date(buckets[buckets.length - 1].endMs);
-
-      const [ventasRangeRaw, comprasRange] = await Promise.all([
-        Venta.findAll({
-          where: {
-            fechaVenta: { [Op.between]: [rangeStart, rangeEnd] },
-            estadoEntrega: { [Op.ne]: 'CANCELADO' }
-          },
-          attributes: ['idVenta', 'fechaVenta', 'total', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
-          raw: true
-        }).catch(() => []),
-        Compra.findAll({
-          where: {
-            fechaCompra: { [Op.between]: [rangeStart, rangeEnd] },
-            estado: { [Op.ne]: 'CANCELADA' }
-          },
-          attributes: ['fechaCompra', 'total', 'subtotal'],
-          raw: true
-        }).catch(() => [])
-      ]);
-      const ventasRange = ventasRangeRaw.filter(isValidCompletedOrApprovedSale);
+      let ventasRange = prefetchedVentasRange;
+      let comprasRange = prefetchedComprasRange;
+      if (ventasRange === null || comprasRange === null) {
+        const rangeStart = new Date(buckets[0].startMs);
+        const rangeEnd = new Date(buckets[buckets.length - 1].endMs);
+        const fetched = await fetchRangeRecords(rangeStart, rangeEnd);
+        ventasRange = fetched.ventas;
+        comprasRange = fetched.compras;
+      }
 
       const lastIdx = buckets.length - 1;
       const matchesBucket = (ts, b, idx) => (
@@ -671,7 +906,7 @@ class DashboardService {
         if (!c.fechaCompra) continue;
         const ts = new Date(c.fechaCompra).getTime();
         if (isNaN(ts)) continue;
-        const monto = parseFloat(c.total || c.subtotal || 0);
+        const monto = getPurchaseNetAmount(c);
         for (let idx = 0; idx < buckets.length; idx++) {
           if (matchesBucket(ts, buckets[idx], idx)) {
             buckets[idx].compras += monto;
@@ -695,26 +930,35 @@ class DashboardService {
     try {
       const { startDate, endDate } = parseDateRange(filtro);
 
-      let dateFilter = "";
+      const dateClauses = [];
       const replacements = {};
-      if (startDate) {
-        dateFilter = "AND v.fechaVenta >= :startDate AND v.fechaVenta <= :endDate";
+      if (startDate instanceof Date && !isNaN(startDate.getTime())) {
+        dateClauses.push('AND v.fechaVenta >= :startDate');
         replacements.startDate = startDate;
-        replacements.endDate = endDate || new Date();
       }
+      if (endDate instanceof Date && !isNaN(endDate.getTime())) {
+        dateClauses.push('AND v.fechaVenta < :endDateExclusive');
+        replacements.endDateExclusive = new Date(endDate.getTime() + 1);
+      }
+      const dateFilter = dateClauses.join(' ');
 
       // Consultar los detalles de venta reales uniendo con venta, producto y variante
       const [rows] = await sequelize.query(`
-        SELECT dv.idVariante, dv.observaciones, dv.cantidad, dv.precioUnitario, dv.subtotal,
+        SELECT dv.idDetalleVenta, dv.idVenta, dv.idVariante, dv.observaciones, dv.cantidad, dv.precioUnitario, dv.subtotal,
                p.nombre as productoNombre, p.precio as productoPrecio,
-               var.nombre as varNombre, var.precio as varPrecio, v.fechaVenta
+               var.nombre as varNombre, var.precio as varPrecio,
+               v.fechaVenta, v.tipoVenta, v.origen, v.estadoEntrega, v.estadoAprobacion,
+               v.observaciones as ventaObservaciones
         FROM detalleventaproducto dv
         INNER JOIN venta v ON dv.idVenta = v.idVenta
         LEFT JOIN variante var ON dv.idVariante = var.idVariante
         LEFT JOIN producto p ON var.idProducto = p.idProducto
-        WHERE v.estadoEntrega != 'CANCELADO'
+        WHERE v.estadoEntrega NOT IN ('CANCELADO', 'RECHAZADO')
           AND (v.estadoAprobacion IS NULL OR v.estadoAprobacion NOT IN ('PENDIENTE', 'RECHAZADO'))
-          AND (v.observaciones IS NULL OR v.observaciones NOT LIKE '%"esDevolucion":true%')
+          AND (v.observaciones IS NULL OR (
+            v.observaciones NOT LIKE '%"esDevolucion":true%'
+            AND v.observaciones NOT LIKE '%"wompiAbandonada":true%'
+          ))
         ${dateFilter}
       `, { replacements }).catch(() => [[]]);
 
@@ -723,7 +967,27 @@ class DashboardService {
       }
 
       const productCounts = {};
+      const itemsByVenta = new Map();
+      const validVentaIdsSet = new Set();
+
       rows.forEach(r => {
+        // Excluir intenciones Wompi no pagadas, canceladas, rechazadas o devoluciones con la misma regla de getStats
+        if (
+          !isValidCompletedOrApprovedSale({
+            idVenta: r.idVenta,
+            tipoVenta: r.tipoVenta,
+            origen: r.origen,
+            estadoEntrega: r.estadoEntrega,
+            estadoAprobacion: r.estadoAprobacion,
+            observaciones: r.ventaObservaciones
+          })
+        ) {
+          return;
+        }
+
+        const vid = Number(r.idVenta || 0);
+        if (vid) validVentaIdsSet.add(vid);
+
         // Ignorar referencias al marcador de sistema (variante/producto 0)
         const isSistema = Number(r.idVariante) === 0 ||
           String(r.productoNombre || '').startsWith('__SISTEMA') ||
@@ -750,21 +1014,10 @@ class DashboardService {
           } catch (e) {}
         }
 
-        // Descartar si es un placeholder genérico o inválido
-        if (
-          !pName ||
-          pName.startsWith("__SISTEMA") ||
-          pName === "Producto" ||
-          pName === "Pedido de Venta" ||
-          pName === "Producto General" ||
-          pName.startsWith("Producto #")
-        ) return;
+        const nombreLimpio = cleanPopularProductName(pName);
+        if (!nombreLimpio) return;
 
-        // Limpiar adiciones entre paréntesis (ej: "Hamburguesa chazin monster - base" o "(+Salsa...)")
-        let nombreLimpio = pName.replace(/\s*\(.*?\)/g, "").replace(/\s*-\s*base/i, "").trim();
-        if (!nombreLimpio || nombreLimpio === "Producto" || nombreLimpio === "Pedido de Venta" || nombreLimpio === "Producto General") return;
-
-        const qty = parseInt(r.cantidad) || 1;
+        const qty = parseInt(r.cantidad, 10) || 1;
         let subtotal = parseFloat(r.subtotal) || 0;
         if (subtotal <= 0 && unitPrice > 0) {
           subtotal = unitPrice * qty;
@@ -772,39 +1025,146 @@ class DashboardService {
           unitPrice = Math.round(subtotal / qty);
         }
 
-        const key = nombreLimpio.toLowerCase();
+        const key = normalizeProductKey(nombreLimpio);
         if (!productCounts[key]) {
-          productCounts[key] = { nombre: nombreLimpio, ventas: 0, ingresos: 0, unitPrice: unitPrice };
+          productCounts[key] = {
+            nombre: nombreLimpio,
+            cantidadBruta: 0,
+            cantidadDevuelta: 0,
+            ingresosBrutos: 0,
+            montoReembolsado: 0,
+            unitPrice
+          };
         }
-        productCounts[key].ventas += qty;
-        productCounts[key].ingresos += subtotal;
+        productCounts[key].cantidadBruta += qty;
+        productCounts[key].ingresosBrutos += subtotal;
         if (!productCounts[key].unitPrice && unitPrice > 0) {
           productCounts[key].unitPrice = unitPrice;
         }
+
+        if (vid) {
+          if (!itemsByVenta.has(vid)) itemsByVenta.set(vid, []);
+          itemsByVenta.get(vid).push({
+            idDetalleVenta: r.idDetalleVenta ? Number(r.idDetalleVenta) : null,
+            idVariante: r.idVariante ? Number(r.idVariante) : null,
+            key,
+            nombreLimpio,
+            unitPrice
+          });
+        }
       });
 
-      const totalGlobalIngresos = Object.values(productCounts).reduce((acc, p) => acc + (p.ingresos || 0), 0);
-      const totalGlobalUnidades = Object.values(productCounts).reduce((acc, p) => acc + (p.ventas || 0), 0);
+      // Descontar devoluciones confirmadas (APROBADA / COMPLETADA) igual que VentasReportesView
+      const validVentaIds = Array.from(validVentaIdsSet);
+      if (validVentaIds.length > 0 && Devolucion && typeof Devolucion.findAll === 'function') {
+        const devRows = await Devolucion.findAll({
+          where: {
+            idVenta: { [Op.in]: validVentaIds },
+            estado: { [Op.in]: ['APROBADA', 'COMPLETADA'] }
+          },
+          attributes: ['idVenta', 'tipoResolucion', 'valorDevuelto', 'productosDevueltos', 'estado', 'estadoReembolso'],
+          raw: true
+        }).catch(() => []);
 
-      const sorted = Object.values(productCounts)
-        .sort((a, b) => b.ventas - a.ventas)
+        for (const dev of (devRows || [])) {
+          const vid = Number(dev?.idVenta || 0);
+          const saleItems = itemsByVenta.get(vid) || [];
+          let devItems = [];
+          if (dev?.productosDevueltos) {
+            try {
+              const parsed = typeof dev.productosDevueltos === 'string'
+                ? JSON.parse(dev.productosDevueltos)
+                : dev.productosDevueltos;
+              if (Array.isArray(parsed)) devItems = parsed;
+            } catch (_) {
+              devItems = [];
+            }
+          }
+          if (devItems.length === 0) continue;
+
+          const estReemb = String(dev.estadoReembolso || '').toUpperCase().trim();
+          const devIsMoney = String(dev.tipoResolucion || '').toLowerCase().includes('dinero') && estReemb !== 'NO_VALIDO';
+          const rawValorDevuelto = devIsMoney ? Math.max(0, parseFloat(dev.valorDevuelto || 0)) : 0;
+
+          const resolved = devItems.map((di) => {
+            const cleanDiName = cleanPopularProductName(di?.nombre || di?.nombreProducto || '');
+            const diKey = cleanDiName ? normalizeProductKey(cleanDiName) : '';
+            const matched = saleItems.find(
+              (si) =>
+                (di?.idDetalleVenta && si.idDetalleVenta && Number(di.idDetalleVenta) === si.idDetalleVenta) ||
+                (di?.idVariante && si.idVariante && Number(di.idVariante) === si.idVariante) ||
+                (diKey && si.key === diKey)
+            );
+            const targetKey = matched?.key || diKey;
+            const qty = Math.max(0, parseInt(di?.cantidad, 10) || 0);
+            const unitPrice = parseFloat(di?.precioUnitario || matched?.unitPrice || 0) || 0;
+            const rawSub = parseFloat(di?.subtotal || 0) || (qty * unitPrice);
+            return { key: targetKey, qty, rawSub };
+          }).filter((ri) => ri.key && ri.qty > 0 && productCounts[ri.key]);
+
+          const totalRawSub = resolved.reduce((s, x) => s + x.rawSub, 0);
+          const totalRawQty = resolved.reduce((s, x) => s + x.qty, 0);
+          let remainingRefund = rawValorDevuelto;
+
+          resolved.forEach((ri, idx) => {
+            let allocatedMoney = 0;
+            if (rawValorDevuelto > 0) {
+              if (idx === resolved.length - 1) {
+                allocatedMoney = Math.max(0, remainingRefund);
+              } else if (totalRawSub > 0) {
+                allocatedMoney = Math.round((ri.rawSub / totalRawSub) * rawValorDevuelto);
+              } else if (totalRawQty > 0) {
+                allocatedMoney = Math.round((ri.qty / totalRawQty) * rawValorDevuelto);
+              }
+              remainingRefund = Math.max(0, remainingRefund - allocatedMoney);
+            }
+            productCounts[ri.key].cantidadDevuelta += ri.qty;
+            productCounts[ri.key].montoReembolsado += allocatedMoney;
+          });
+        }
+      }
+
+      const netList = Object.values(productCounts)
+        .map((p) => {
+          const ventasNetas = Math.max(0, p.cantidadBruta - p.cantidadDevuelta);
+          const ingresosBrutos = Math.round(p.ingresosBrutos);
+          const montoReembolsado = Math.min(ingresosBrutos, Math.round(p.montoReembolsado));
+          const ingresosNetos = Math.max(0, ingresosBrutos - montoReembolsado);
+          const precioUnitario = p.cantidadBruta > 0 && ingresosBrutos > 0
+            ? Math.round(ingresosBrutos / p.cantidadBruta)
+            : (p.unitPrice || 0);
+          return {
+            nombre: p.nombre,
+            ventas: ventasNetas,
+            ingresos: ingresosNetos,
+            precioUnitario
+          };
+        })
+        .filter((p) => p.ventas > 0);
+
+      const totalGlobalUnidades = netList.reduce((acc, p) => acc + p.ventas, 0);
+      const totalGlobalIngresos = netList.reduce((acc, p) => acc + p.ingresos, 0);
+
+      const sorted = netList
+        .sort((a, b) => b.ventas - a.ventas || b.ingresos - a.ingresos)
         .slice(0, 5);
 
       return sorted.map((p, i) => {
-        const precioUnitario = p.ventas > 0 && p.ingresos > 0
-          ? Math.round(p.ingresos / p.ventas)
-          : (p.unitPrice || 0);
-        const porcentaje = totalGlobalIngresos > 0
+        const porcentajeUnidades = totalGlobalUnidades > 0
+          ? Math.round((p.ventas / totalGlobalUnidades) * 1000) / 10
+          : 0;
+        const porcentajeIngresos = totalGlobalIngresos > 0
           ? Math.round((p.ingresos / totalGlobalIngresos) * 1000) / 10
-          : (totalGlobalUnidades > 0 ? Math.round((p.ventas / totalGlobalUnidades) * 1000) / 10 : 0);
+          : 0;
 
         return {
           id: i + 1,
           nombre: p.nombre,
           ventas: p.ventas,
-          ingresos: Math.round(p.ingresos),
-          precioUnitario,
-          porcentaje
+          ingresos: p.ingresos,
+          precioUnitario: p.precioUnitario,
+          porcentaje: porcentajeUnidades,
+          porcentajeIngresos
         };
       });
     } catch (error) {
@@ -817,12 +1177,11 @@ class DashboardService {
     try {
       const { startDate, endDate } = parseDateRange(filtro);
       const whereVentas = {
-        estadoEntrega: { [Op.ne]: 'CANCELADO' }
+        estadoEntrega: { [Op.notIn]: ['CANCELADO', 'RECHAZADO'] }
       };
-      if (startDate) {
-        whereVentas.fechaVenta = {
-          [Op.between]: [startDate, endDate || new Date()]
-        };
+      const fechaCond = buildDateRangeWhere(startDate, endDate, Op);
+      if (fechaCond) {
+        whereVentas.fechaVenta = fechaCond;
       }
 
       const [resenasRaw, ventasRaw, productosCatalogo] = await Promise.all([
@@ -833,7 +1192,7 @@ class DashboardService {
         }).catch(() => []),
         Venta.findAll({
           where: whereVentas,
-          attributes: ['idVenta', 'idCliente', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
+          attributes: ['idVenta', 'idCliente', 'tipoVenta', 'origen', 'estadoEntrega', 'estadoAprobacion', 'observaciones'],
           include: [
             {
               model: DetalleVentaProducto,
@@ -975,17 +1334,35 @@ class DashboardService {
     try {
       const VentaService = require('./ventaService');
       const { Venta, Cliente, User, DetalleVentaProducto } = require('../../persistence/models');
-      const { startDate, endDate } = parseDateRange(filtro);
+      const andClauses = [
+        ...VentaService.buildExcludeUnpaidWompiClauses(Op),
+        {
+          [Op.or]: [
+            { estadoAprobacion: null },
+            { estadoAprobacion: { [Op.ne]: 'RECHAZADO' } }
+          ]
+        },
+        {
+          [Op.or]: [
+            { observaciones: null },
+            { observaciones: { [Op.notLike]: '%"esDevolucion":true%' } }
+          ]
+        }
+      ];
       const where = {
         estadoEntrega: {
-          [Op.notIn]: ['LISTO', 'ENTREGADO', 'CANCELADO', 'EN_CAMINO']
+          [Op.notIn]: ['LISTO', 'ENTREGADO', 'CANCELADO', 'EN_CAMINO', 'RECHAZADO']
         },
-        [Op.and]: VentaService.buildExcludeUnpaidWompiClauses(Op)
+        [Op.and]: andClauses
       };
-      if (startDate) {
-        where.fechaVenta = {
-          [Op.between]: [startDate, endDate || new Date()]
-        };
+      // Operación en tiempo real: no filtrar comandas activas por períodos históricos del dashboard
+      // a menos que el llamador pida explícitamente respectDateRange=true.
+      if (filtro && (filtro.respectDateRange === true || filtro.respectDateRange === 'true')) {
+        const { startDate, endDate } = parseDateRange(filtro);
+        const fechaCond = buildDateRangeWhere(startDate, endDate, Op);
+        if (fechaCond) {
+          where.fechaVenta = fechaCond;
+        }
       }
 
       const ventas = await Venta.findAll({
@@ -1000,11 +1377,18 @@ class DashboardService {
           { model: DetalleVentaProducto, as: 'detalles' }
         ],
         order: [['idVenta', 'DESC']],
-        limit: 10
+        limit: 20
       });
 
       return ventas
-        .filter((v) => !VentaService.isUnpaidWompiIntention(v))
+        .filter((v) => {
+          if (VentaService.isUnpaidWompiIntention(v)) return false;
+          const aprob = String(v?.estadoAprobacion || '').toUpperCase().trim();
+          if (aprob === 'RECHAZADO') return false;
+          const obs = parseObsJsonSafe(v?.observaciones);
+          if (obs.esDevolucion === true || obs.wompiAbandonada === true) return false;
+          return true;
+        })
         .map(v => VentaService.formatVenta(v));
     } catch (error) {
       console.error('Error in getVentasRecientes:', error);
@@ -1020,15 +1404,29 @@ class DashboardService {
       const { startDate, endDate } = parseDateRange(filtro);
 
       const whereVentas = {
-        estadoEntrega: { [Op.ne]: 'CANCELADO' }
+        estadoEntrega: { [Op.notIn]: ['CANCELADO', 'RECHAZADO'] },
+        [Op.and]: [
+          ...VentaService.buildExcludeUnpaidWompiClauses(Op),
+          {
+            [Op.or]: [
+              { estadoAprobacion: null },
+              { estadoAprobacion: { [Op.ne]: 'RECHAZADO' } }
+            ]
+          },
+          {
+            [Op.or]: [
+              { observaciones: null },
+              { observaciones: { [Op.notLike]: '%"esDevolucion":true%' } }
+            ]
+          }
+        ]
       };
-      if (startDate) {
-        whereVentas.fechaVenta = {
-          [Op.between]: [startDate, endDate || new Date()]
-        };
+      const fechaCond = buildDateRangeWhere(startDate, endDate, Op);
+      if (fechaCond) {
+        whereVentas.fechaVenta = fechaCond;
       }
 
-      const [resenasData, ventas] = await Promise.all([
+      const [resenasData, ventasRaw] = await Promise.all([
         ResenaService.getRecientes(20).catch(() => ({ promedioGlobal: 0, total: 0, resenas: [] })),
         Venta.findAll({
           where: whereVentas,
@@ -1045,6 +1443,17 @@ class DashboardService {
           limit: 80
         }).catch(() => [])
       ]);
+
+      const ventas = (Array.isArray(ventasRaw) ? ventasRaw : []).filter((v) => {
+        if (VentaService.isUnpaidWompiIntention(v)) return false;
+        const entrega = String(v?.estadoEntrega || '').toUpperCase().trim();
+        if (entrega === 'CANCELADO' || entrega === 'RECHAZADO') return false;
+        const aprob = String(v?.estadoAprobacion || '').toUpperCase().trim();
+        if (aprob === 'RECHAZADO') return false;
+        const obs = parseObsJsonSafe(v?.observaciones);
+        if (obs.esDevolucion === true || obs.wompiAbandonada === true) return false;
+        return true;
+      });
 
       const isTrivialObservation = (raw) => {
         const clean = String(raw || '').trim();
@@ -1271,5 +1680,16 @@ class DashboardService {
     }
   }
 }
+
+DashboardService._helpers = {
+  parseDateRange,
+  buildDateRangeWhere,
+  isValidCompletedOrApprovedSale,
+  isValidPurchaseForDashboard,
+  getPurchaseNetAmount,
+  isOnlineOrDomicilioSale,
+  normalizeProductKey,
+  cleanPopularProductName
+};
 
 module.exports = DashboardService;

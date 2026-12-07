@@ -20,17 +20,21 @@ const STAFF_VENTAS_VIEW = ['Gestión de Ventas', 'Gestión de Producción', 'Das
 
 // Aísla la caché entre clientes (solo ven sus propios pedidos) y staff autorizado
 const cacheVentasScoped = cacheResponse('ventas', {
-  ttlMs: 12000,
-  cacheControl: 'private, max-age=8',
+  ttlMs: 10000,
+  cacheControl: 'private, no-cache',
   keyResolver: (req) => {
-    if (userHasPrivilege(req.user, STAFF_VENTAS_VIEW, 'Ver')) {
+    const onlyOwn =
+      req.query?.misPedidos === '1' ||
+      req.query?.misPedidos === 'true' ||
+      req.query?.onlyMine === '1';
+    if (!onlyOwn && userHasPrivilege(req.user, STAFF_VENTAS_VIEW, 'Ver')) {
       return 'staff';
     }
     const uid = req.user?.idUsuario || req.user?.id;
     return uid ? `cliente:${uid}` : false;
   }
 });
-const cacheVentasStats = cacheResponse('ventas', { ttlMs: 15000, cacheControl: 'private, max-age=10' });
+const cacheVentasStats = cacheResponse('ventas', { ttlMs: 10000, cacheControl: 'private, no-cache' });
 
 router.route('/')
   .get(protect, cacheVentasScoped, getVentas)

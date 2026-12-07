@@ -75,7 +75,10 @@ const getVentasStats = async (req, res, next) => {
       fechaInicio: req.query.fechaInicio,
       fechaFin: req.query.fechaFin,
       startDate: req.query.startDate,
-      endDate: req.query.endDate
+      endDate: req.query.endDate,
+      origen: req.query.origen,
+      tipoEntrega: req.query.tipoEntrega,
+      metodoPago: req.query.metodoPago
     };
     const stats = await VentaService.getStats(filter);
     res.json(stats);
@@ -115,8 +118,10 @@ const createVenta = async (req, res, next) => {
     const payload = { ...(req.body || {}) };
     delete payload.esDevolucion;
     delete payload._trustedDevolucion;
+    delete payload._staffSaleAuthorized;
     delete payload.aprobadoPorUsuarioId;
     payload.idUsuario = req.user.idUsuario || req.user.id;
+    payload._staffSaleAuthorized = Boolean(canCreateStaffSale);
 
     const isOnlinePersonalPurchase =
       String(payload.origen || '').toUpperCase().trim() === 'ONLINE' &&

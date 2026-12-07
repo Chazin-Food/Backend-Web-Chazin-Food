@@ -812,7 +812,14 @@ class VentaService {
     if (range.start || range.end) {
       const fechaFilter = {};
       if (range.start) fechaFilter[Op.gte] = range.start;
-      if (range.end) fechaFilter[Op.lte] = range.end;
+      if (range.end) {
+        // Intervalo semiabierto [start, nextDayStart) para evitar truncamiento de .999ms en columnas DATETIME de MySQL/TiDB
+        if (range.end instanceof Date && range.end.getUTCMilliseconds() === 999) {
+          fechaFilter[Op.lt] = new Date(range.end.getTime() + 1);
+        } else {
+          fechaFilter[Op.lte] = range.end;
+        }
+      }
       where.fechaVenta = fechaFilter;
     }
 
@@ -825,7 +832,7 @@ class VentaService {
       } else if (eNorm === 'listo' || eNorm === 'listos') {
         where.estadoEntrega = { [Op.in]: ['LISTO', 'Listo', 'Listos'] };
       } else if (eNorm === 'completada' || eNorm === 'completadas' || eNorm === 'entregado') {
-        where.estadoEntrega = { [Op.in]: ['ENTREGADO', 'LISTO', 'Completada'] };
+        where.estadoEntrega = { [Op.in]: ['ENTREGADO', 'Completada'] };
       } else if (eNorm === 'anulada' || eNorm === 'cancelada') {
         where.estadoEntrega = { [Op.in]: ['CANCELADO', 'Anulada'] };
       }
@@ -841,45 +848,135 @@ class VentaService {
       andClauses.push({ idUsuario: Number(filterObj.scopeUsuarioId) });
     }
 
-    if (filterObj.origen && filterObj.origen !== 'Todos') {
-      const oNorm = String(filterObj.origen).toUpperCase().trim();
-      if (oNorm === 'ONLINE' || oNorm.includes('ONLINE')) {
-        andClauses.push({
+    const buildOnlineCondition = () => ({
+      [Op.or]: [
+        { origen: 'ONLINE' },
+        { tipoVenta: 'DOMICILIO' },
+        { observaciones: { [Op.like]: '%"origen":"ONLINE"%' } }
+      ]
+    });
+
+    const buildPuntoFisicoCondition = () => ({
+      [Op.and]: [
+        {
           [Op.or]: [
-            { tipoVenta: 'DOMICILIO' },
-            { observaciones: { [Op.like]: '%"origen":"ONLINE"%' } }
+            { origen: null },
+            { origen: { [Op.ne]: 'ONLINE' } }
           ]
-        });
-      } else if (oNorm === 'POS' || oNorm.includes('FISIC') || oNorm.includes('FÍSIC')) {
-        andClauses.push({
-          tipoVenta: { [Op.ne]: 'DOMICILIO' },
+        },
+        {
+          [Op.or]: [
+            { tipoVenta: null },
+            { tipoVenta: { [Op.ne]: 'DOMICILIO' } }
+          ]
+        },
+        {
           [Op.or]: [
             { observaciones: null },
             { observaciones: { [Op.notLike]: '%"origen":"ONLINE"%' } }
           ]
-        });
+        }
+      ]
+    });
+
+    if (filterObj.origen && filterObj.origen !== 'Todos') {
+      const oNorm = String(filterObj.origen).toUpperCase().trim();
+      if (oNorm === 'ONLINE' || oNorm.includes('ONLINE')) {
+        andClauses.push(buildOnlineCondition());
+      } else if (oNorm === 'POS' || oNorm.includes('FISIC') || oNorm.includes('FÍSIC')) {
+        andClauses.push(buildPuntoFisicoCondition());
       }
     }
 
     if (filterObj.tipoEntrega && filterObj.tipoEntrega !== 'Todos') {
       const teNorm = String(filterObj.tipoEntrega).toLowerCase().trim();
-      if (teNorm.includes('domicilio')) {
+      if (teNorm.includes('domicilio') || teNorm.includes('delivery')) {
         andClauses.push({
           [Op.or]: [
             { tipoVenta: 'DOMICILIO' },
-            { observaciones: { [Op.like]: '%Domicilio%' } }
+            { observaciones: { [Op.like]: '%"tipoEntrega":"Domicilio%' } },
+            { observaciones: { [Op.like]: '%"tipoEntrega":"domicilio%' } },
+            { observaciones: { [Op.like]: '%"tipoEntrega":"Delivery%' } }
           ]
         });
-      } else if (teNorm.includes('mesa') || teNorm.includes('local') || teNorm.includes('recoger')) {
+      } else if (teNorm.includes('mesa') || teNorm.includes('local') || teNorm.includes('recoger') || teNorm.includes('llevar')) {
         andClauses.push({
-          tipoVenta: { [Op.ne]: 'DOMICILIO' }
+          [Op.and]: [
+            {
+              [Op.or]: [
+                { tipoVenta: null },
+                { tipoVenta: { [Op.ne]: 'DOMICILIO' } }
+              ]
+            },
+            {
+              [Op.or]: [
+                { observaciones: null },
+                {
+                  [Op.and]: [
+                    { observaciones: { [Op.notLike]: '%"tipoEntrega":"Domicilio%' } },
+                    { observaciones: { [Op.notLike]: '%"tipoEntrega":"domicilio%' } },
+                    { observaciones: { [Op.notLike]: '%"tipoEntrega":"Delivery%' } }
+                  ]
+                }
+              ]
+            }
+          ]
         });
       }
     }
 
     if (filterObj.metodoPago && filterObj.metodoPago !== 'Todos') {
       const mpNorm = String(filterObj.metodoPago).trim();
-      andClauses.push({ observaciones: { [Op.like]: `%${mpNorm}%` } });
+      const mpLower = mpNorm.toLowerCase();
+      if (mpLower.includes('wompi') || mpLower.includes('pasarela') || mpLower.includes('pse')) {
+        andClauses.push({
+          [Op.or]: [
+            { observaciones: { [Op.like]: '%"metodoPago":"Wompi%' } },
+            { observaciones: { [Op.like]: '%"metodoPago":"wompi%' } },
+            { observaciones: { [Op.like]: '%"wompiTransactionId"%' } },
+            { observaciones: { [Op.like]: '%"wompiReference"%' } },
+            {
+              [Op.and]: [
+                buildOnlineCondition(),
+                {
+                  [Op.or]: [
+                    { observaciones: null },
+                    { observaciones: { [Op.notLike]: '%"esDevolucion":true%' } }
+                  ]
+                }
+              ]
+            }
+          ]
+        });
+      } else if (mpLower.includes('efectivo')) {
+        andClauses.push({
+          [Op.and]: [
+            buildPuntoFisicoCondition(),
+            {
+              [Op.or]: [
+                { observaciones: null },
+                { observaciones: { [Op.like]: '%"metodoPago":"Efectivo%' } },
+                { observaciones: { [Op.like]: '%"metodoPago":"efectivo%' } },
+                {
+                  [Op.and]: [
+                    { observaciones: { [Op.notLike]: '%"metodoPago":"Wompi%' } },
+                    { observaciones: { [Op.notLike]: '%"metodoPago":"Tarjeta%' } },
+                    { observaciones: { [Op.notLike]: '%"metodoPago":"Transfer%' } },
+                    { observaciones: { [Op.notLike]: '%"wompiTransactionId"%' } }
+                  ]
+                }
+              ]
+            }
+          ]
+        });
+      } else {
+        andClauses.push({
+          [Op.or]: [
+            { observaciones: { [Op.like]: `%"metodoPago":"${mpNorm}%` } },
+            { observaciones: { [Op.like]: `%${mpNorm}%` } }
+          ]
+        });
+      }
     }
 
     if (filterObj.search && String(filterObj.search).trim()) {
@@ -1088,14 +1185,15 @@ class VentaService {
             idVenta: { [Op.in]: validVentaIds },
             estado: { [Op.in]: ['APROBADA', 'COMPLETADA'] }
           },
-          attributes: ['idDevolucion', 'idVenta', 'tipoResolucion', 'valorDevuelto', 'productosDevueltos'],
+          attributes: ['idDevolucion', 'idVenta', 'tipoResolucion', 'valorDevuelto', 'productosDevueltos', 'estadoReembolso'],
           raw: true
         });
         const refundedBySale = new Map();
         for (const d of (devRows || [])) {
           devolucionesCount++;
           const vid = Number(d.idVenta || 0);
-          const isMoney = String(d.tipoResolucion || '').toLowerCase().includes('dinero');
+          const estReemb = String(d.estadoReembolso || '').toUpperCase().trim();
+          const isMoney = String(d.tipoResolucion || '').toLowerCase().includes('dinero') && estReemb !== 'NO_VALIDO';
           const rawVal = isMoney ? Math.max(0, parseFloat(d.valorDevuelto || 0)) : 0;
           if (rawVal > 0 && vid) {
             const saleMax = validVentaTotalsMap.get(vid) || 0;
@@ -1310,11 +1408,11 @@ class VentaService {
       throw error;
     }
 
-    // Determine if the operating user is sales staff across all assigned roles (Administrador idRol=1 o Vendedor idRol=3)
+    // Determine if the operating user is sales staff across all assigned roles (Administrador idRol=1, Vendedor idRol=3, o rol autorizado con privilegio POS/Ventas)
     const UserService = require('./userService');
     const { userHasSalesStaffRole } = require('../../infrastructure/utils/userRoleUtils');
     const userRoleEntries = await UserService.loadUserRolesEntries(userObj, { includePermisos: false }).catch(() => []);
-    const isStaff = userHasSalesStaffRole({
+    const isStaff = Boolean(data._staffSaleAuthorized) || userHasSalesStaffRole({
       idRol: userObj.idRol,
       rol: userObj.rolInfo ? userObj.rolInfo.nombre : '',
       rolInfo: userObj.rolInfo,
@@ -2596,6 +2694,7 @@ class VentaService {
         idCliente: finalClienteId,
         idUsuario: responsibleUserId,
         idDescuento: data.idDescuento || null,
+        fechaVenta: now,
         tipoVenta: resolvedTipoVenta,
         subtotal: finalSubtotal,
         descuentoAplicado: finalDescuento,

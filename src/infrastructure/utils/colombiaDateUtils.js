@@ -198,7 +198,29 @@ function getColombiaPeriodRange(periodo = '', options = {}) {
     }
   };
 
-  if (p === 'hoy') {
+  const cleanRawStart = rawStart !== undefined && rawStart !== null && String(rawStart).trim() !== ''
+    ? String(rawStart).trim()
+    : null;
+  const cleanRawEnd = rawEnd !== undefined && rawEnd !== null && String(rawEnd).trim() !== ''
+    ? String(rawEnd).trim()
+    : null;
+
+  if (cleanRawStart || cleanRawEnd) {
+    let effStart = cleanRawStart;
+    let effEnd = cleanRawEnd;
+    if (effStart && effEnd) {
+      const sIso = extractDateOnlyISO(effStart);
+      const eIso = extractDateOnlyISO(effEnd);
+      if (sIso && eIso && sIso > eIso) {
+        effStart = eIso;
+        effEnd = sIso;
+      }
+    }
+    start = effStart ? colombiaStartOfDay(effStart) : null;
+    end = effEnd ? colombiaEndOfDay(effEnd) : null;
+    setCustomPrevIfBounded();
+    resolvedPeriod = 'personalizado';
+  } else if (p === 'hoy') {
     start = colombiaStartOfDay(todayISO);
     end = colombiaEndOfDay(todayISO);
     const yesterdayISO = addDaysColombiaISO(todayISO, -1);
@@ -259,7 +281,7 @@ function getColombiaPeriodRange(periodo = '', options = {}) {
     end = colombiaEndOfDay(`${targetYear}-12-31`);
     prevStart = colombiaStartOfDay(`${targetYear - 1}-01-01`);
     prevEnd = colombiaEndOfDay(`${targetYear - 1}-12-31`);
-    labelVariacion = 'vs año anterior';
+    labelVariacion = targetYear !== parts.year ? `vs ${targetYear - 1}` : 'vs año anterior';
   } else if (p === 'ano_anterior' || p === 'año anterior' || p === 'ano anterior') {
     const prevTargetYear = targetYear - 1;
     start = colombiaStartOfDay(`${prevTargetYear}-01-01`);
@@ -292,11 +314,6 @@ function getColombiaPeriodRange(periodo = '', options = {}) {
       day: parts.day,
       periodo: p
     };
-  } else if (rawStart || rawEnd) {
-    start = rawStart ? colombiaStartOfDay(rawStart) : null;
-    end = rawEnd ? colombiaEndOfDay(rawEnd) : null;
-    setCustomPrevIfBounded();
-    resolvedPeriod = 'personalizado';
   } else if (!isNaN(parsedYear)) {
     start = colombiaStartOfDay(`${parsedYear}-01-01`);
     end = colombiaEndOfDay(`${parsedYear}-12-31`);

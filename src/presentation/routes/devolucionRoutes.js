@@ -13,7 +13,7 @@ const {
 const { protect, requirePrivilege } = require('../../infrastructure/middlewares/authMiddleware');
 const { cacheResponse } = require('../../infrastructure/utils/apiCache');
 
-const cacheDevoluciones = cacheResponse('devoluciones', { ttlMs: 15000, cacheControl: 'private, max-age=10' });
+const cacheDevoluciones = cacheResponse('devoluciones', { ttlMs: 10000, cacheControl: 'private, no-cache' });
 const cachePoliticas = cacheResponse('devoluciones', { ttlMs: 60000, cacheControl: 'public, max-age=30, stale-while-revalidate=60' });
 
 // Consulta pública de políticas de devolución
