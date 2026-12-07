@@ -802,10 +802,14 @@ class CompraService {
   }
 
   static async _validarReemplazosAntesDeAplicar(parsedDetalles) {
+    const salidasPorInsumo = new Map();
+    const entradasReemplazo = new Map();
+
     for (const item of parsedDetalles) {
       const idInsumo = Number(item.idInsumo);
       const cantDev = parseFloat(item.cantidadCancelada || item.cantidad || 0);
       if (!idInsumo || cantDev <= 0) continue;
+      salidasPorInsumo.set(idInsumo, (salidasPorInsumo.get(idInsumo) || 0) + cantDev);
 
       const esCambio =
         item.tipoCompensacion === 'CAMBIO_PRODUCTO' ||
@@ -826,6 +830,10 @@ class CompraService {
         throw error;
       }
 
+      entradasReemplazo.set(idReemplazo, (entradasReemplazo.get(idReemplazo) || 0) + cantReemplazo);
+    }
+
+    for (const [idReemplazo, cantReemplazoTotal] of entradasReemplazo.entries()) {
       const insReemplazo = await Insumo.findByPk(idReemplazo);
       if (!insReemplazo || Number(insReemplazo.eliminado || 0) === 1) {
         const error = new Error('El insumo de reemplazo seleccionado no existe o fue eliminado.');
@@ -834,14 +842,19 @@ class CompraService {
       }
       const controlarStock = !String(insReemplazo.descripcion || '').includes('[NO_STOCK_CONTROL]');
       const stockActualReemp = parseFloat(insReemplazo.stock) || 0;
+      const salidaMismoInsumo = salidasPorInsumo.get(idReemplazo) || 0;
+      const stockBaseReemp = Math.max(0, stockActualReemp - salidaMismoInsumo);
       const stockMaxReemp = controlarStock && insReemplazo.stockMaximo !== undefined && insReemplazo.stockMaximo !== null
         ? parseFloat(insReemplazo.stockMaximo)
         : 0;
-      if (controlarStock && stockMaxReemp > 0 && stockActualReemp + cantReemplazo > stockMaxReemp) {
-        const disponible = Math.max(0, Math.round((stockMaxReemp - stockActualReemp) * 100) / 100);
-        const error = new Error(
-          `El ingreso por cambio de "${insReemplazo.nombre}" excede su stock máximo (${stockMaxReemp} ${insReemplazo.unidadMedida || 'und'}). Stock actual: ${stockActualReemp}, espacio disponible: ${disponible}.`
-        );
+      const unidad = insReemplazo.unidadMedida || 'und';
+
+      if (controlarStock && stockMaxReemp > 0 && stockBaseReemp + cantReemplazoTotal > stockMaxReemp) {
+        const disponible = Math.max(0, Math.round((stockMaxReemp - stockBaseReemp) * 100) / 100);
+        const msg = disponible <= 0
+          ? `El insumo "${insReemplazo.nombre}" no tiene stock disponible (stock lleno: ${stockActualReemp} / ${stockMaxReemp} ${unidad}). Edita el stock máximo de ese insumo o cambia de insumo.`
+          : `El insumo "${insReemplazo.nombre}" excede su stock máximo (${stockMaxReemp} ${unidad}). Stock actual: ${stockActualReemp}, espacio disponible: ${disponible} ${unidad}. Edita el stock máximo o cambia de insumo.`;
+        const error = new Error(msg);
         error.statusCode = 400;
         throw error;
       }

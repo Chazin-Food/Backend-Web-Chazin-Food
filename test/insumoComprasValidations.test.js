@@ -699,3 +699,92 @@ test('CompraService.cancelar valida fecha de hoy en Colombia, calcula IVA propor
     CompraService.getById = origCompraGetById;
   }
 });
+
+test('CompraService._validarReemplazosAntesDeAplicar bloquea si el insumo de reemplazo tiene stock lleno o excede stockMaximo', async () => {
+  const { Insumo } = models;
+  const origInsumoFindByPk = Insumo.findByPk;
+
+  try {
+    Insumo.findByPk = async (id) => {
+      if (Number(id) === 50) {
+        return {
+          idInsumo: 50,
+          nombre: 'Queso Mozzarella',
+          unidadMedida: 'Kg',
+          stock: 40,
+          stockMaximo: 40,
+          descripcion: '',
+          eliminado: 0
+        };
+      }
+      if (Number(id) === 51) {
+        return {
+          idInsumo: 51,
+          nombre: 'Tocineta',
+          unidadMedida: 'Kg',
+          stock: 15,
+          stockMaximo: 20,
+          descripcion: '',
+          eliminado: 0
+        };
+      }
+      return null;
+    };
+
+    // Caso 1: Stock lleno (40 / 40) -> mensaje indica no tiene stock disponible y editar stock máximo o cambiar insumo
+    await assert.rejects(
+      () =>
+        CompraService._validarReemplazosAntesDeAplicar([
+          {
+            idInsumo: 10,
+            cantidadCancelada: 2,
+            tipoCompensacion: 'CAMBIO_PRODUCTO',
+            insumoReemplazoId: 50,
+            cantidadReemplazo: 2
+          }
+        ]),
+      (err) =>
+        err.statusCode === 400 &&
+        /no tiene stock disponible/i.test(err.message) &&
+        /Edita el stock m[aá]ximo.*cambia de insumo/i.test(err.message)
+    );
+
+    // Caso 2: Varios ítems hacia el mismo reemplazo superan el espacio disponible (15 + 3 + 4 = 22 > 20)
+    await assert.rejects(
+      () =>
+        CompraService._validarReemplazosAntesDeAplicar([
+          {
+            idInsumo: 10,
+            cantidadCancelada: 3,
+            tipoCompensacion: 'CAMBIO_PRODUCTO',
+            insumoReemplazoId: 51,
+            cantidadReemplazo: 3
+          },
+          {
+            idInsumo: 11,
+            cantidadCancelada: 4,
+            tipoCompensacion: 'CAMBIO_PRODUCTO',
+            insumoReemplazoId: 51,
+            cantidadReemplazo: 4
+          }
+        ]),
+      (err) =>
+        err.statusCode === 400 &&
+        /excede su stock m[aá]ximo/i.test(err.message) &&
+        /espacio disponible: 5/i.test(err.message)
+    );
+
+    // Caso 3: Dentro del cupo disponible (15 + 5 = 20) -> permitido
+    await CompraService._validarReemplazosAntesDeAplicar([
+      {
+        idInsumo: 10,
+        cantidadCancelada: 5,
+        tipoCompensacion: 'CAMBIO_PRODUCTO',
+        insumoReemplazoId: 51,
+        cantidadReemplazo: 5
+      }
+    ]);
+  } finally {
+    Insumo.findByPk = origInsumoFindByPk;
+  }
+});

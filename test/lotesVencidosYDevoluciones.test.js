@@ -326,3 +326,25 @@ test('DevolucionService._crearOrdenReemplazoParaDevolucion conserva pedido vs en
   }
 });
 
+test('DevolucionService.calculateSaleEligibility bloquea devolución si no se aceptaron políticas de devolución en el pedido y permite cuando se aceptan', () => {
+  const nowIso = new Date().toISOString();
+
+  const rechazadaSinPolitica = DevolucionService.calculateSaleEligibility({
+    idVenta: 801,
+    estadoEntrega: 'ENTREGADO',
+    fechaVenta: nowIso,
+    observaciones: JSON.stringify({ aceptaPoliticaDevoluciones: false })
+  });
+  assert.equal(rechazadaSinPolitica.elegible, false);
+  assert.equal(rechazadaSinPolitica.aceptaPoliticaDevoluciones, false);
+  assert.match(rechazadaSinPolitica.razon, /No aceptaste las políticas de devolución/i);
+
+  const permitidaConPolitica = DevolucionService.calculateSaleEligibility({
+    idVenta: 802,
+    estadoEntrega: 'ENTREGADO',
+    fechaVenta: nowIso,
+    observaciones: JSON.stringify({ aceptaPoliticaDevoluciones: true })
+  });
+  assert.equal(permitidaConPolitica.elegible, true);
+});
+

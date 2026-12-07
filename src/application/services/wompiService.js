@@ -259,7 +259,9 @@ class WompiService {
         estadoAprobacion: 'PENDIENTE',
         ...(existingObs.aceptaPoliticaDevoluciones !== undefined
           ? { aceptaPoliticaDevoluciones: Boolean(existingObs.aceptaPoliticaDevoluciones) }
-          : {}),
+          : existingObs.aceptaPoliticaDevolucion !== undefined
+            ? { aceptaPoliticaDevoluciones: Boolean(existingObs.aceptaPoliticaDevolucion) }
+            : {}),
         fechaIntencion: new Date().toISOString()
       })
     };

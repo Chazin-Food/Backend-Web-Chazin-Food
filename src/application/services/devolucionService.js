@@ -97,6 +97,28 @@ function calculateSaleEligibility(venta, evalNow = null) {
     };
   }
 
+  if (
+    obsVentaCheck &&
+    typeof obsVentaCheck === 'object' &&
+    (
+      obsVentaCheck.aceptaPoliticaDevoluciones === false ||
+      obsVentaCheck.aceptaPoliticaDevoluciones === 'false' ||
+      obsVentaCheck.aceptaPoliticaDevolucion === false ||
+      obsVentaCheck.aceptaPoliticaDevolucion === 'false'
+    )
+  ) {
+    return {
+      elegible: false,
+      razon: 'No aceptaste las políticas de devolución al confirmar este pedido, por lo que no puedes solicitar devoluciones para esta orden.',
+      aceptaPoliticaDevoluciones: false,
+      horasRestantes: 0,
+      diasTranscurridos: 0,
+      cumplePlazo: false,
+      esVentaEntregada: true,
+      fechaEntregaRef: null
+    };
+  }
+
   const deliveryRefDate = resolveDeliveryReferenceDate(venta, obsVentaCheck);
   const parsedEval = evalNow ? new Date(evalNow) : null;
   const refNow = parsedEval && !isNaN(parsedEval.getTime()) ? parsedEval : new Date();
@@ -1116,5 +1138,6 @@ class DevolucionService {
 
 DevolucionService.validateAndNormalizeDatosReembolso = validateAndNormalizeDatosReembolso;
 DevolucionService.extractVentaDeliveryContext = extractVentaDeliveryContext;
+DevolucionService.calculateSaleEligibility = calculateSaleEligibility;
 
 module.exports = DevolucionService;
