@@ -1,5 +1,5 @@
 const { Op } = require('sequelize');
-const { Product, CategoriaProducto, CategoriaInsumo, Proveedor, Evento, Variante, VarianteInsumo, ComboProducto, FichaTecnica, DetalleFichaInsumo, Insumo, LoteInsumo, DetalleVentaProducto, Resena } = require('../../persistence/models');
+const { Product, CategoriaProducto, CategoriaInsumo, Proveedor, Evento, Variante, VarianteInsumo, ComboProducto, FichaTecnica, DetalleFichaInsumo, Insumo, LoteInsumo, DetalleVentaProducto, DetalleCompraInsumo, Compra, Resena } = require('../../persistence/models');
 const FichaTecnicaService = require('./fichaTecnicaService');
 const EventoService = require('./eventoService');
 const {
@@ -243,12 +243,12 @@ class ProductService {
 
   static async _queryFormattedProducts({ eliminado = 0, order = [['idProducto', 'ASC']], onlyActiveVariants = false, tipoProducto = null } = {}) {
     await Promise.all([
-      ensureVarianteEventoSchemaOnce(),
+      ensureVarianteEventoSchemaOnce().catch(() => {}),
       ensureInsumoVentaProductoSchemaOnce(),
       ensureProductInventoryDomainSchemaOnce()
     ]);
     const todayCol = getColombiaDateISO();
-    const [products, fichas, allInsumos, allLotes, ventasPorVariante, activeAssocEvents, allProveedores] = await Promise.all([
+    const [products, fichas, allInsumos, allLotes, ventasPorVariante, activeAssocEvents, allProveedores, comprasPorInsumo, combosComponentes] = await Promise.all([
       Product.findAll({
         where: {
           eliminado,
@@ -394,8 +394,45 @@ class ProductService {
 
       Proveedor && typeof Proveedor.findAll === 'function'
         ? Proveedor.findAll({ attributes: ['idProveedor', 'nombre'], raw: true }).catch(() => [])
+        : Promise.resolve([]),
+
+      DetalleCompraInsumo && Compra && typeof DetalleCompraInsumo.findAll === 'function'
+        ? DetalleCompraInsumo.findAll({
+            attributes: [
+              'idInsumo',
+              [DetalleCompraInsumo.sequelize.fn('COUNT', DetalleCompraInsumo.sequelize.col('detallecomprainsumo.idDetalleCompra')), 'totalCompras']
+            ],
+            include: [{
+              model: Compra,
+              attributes: [],
+              where: { estado: { [Op.notIn]: ['CANCELADA', 'ANULADA'] } }
+            }],
+            group: ['idInsumo'],
+            raw: true
+          }).catch(() => [])
+        : Promise.resolve([]),
+
+      ComboProducto && typeof ComboProducto.findAll === 'function'
+        ? ComboProducto.findAll({
+            attributes: ['idProducto'],
+            include: [{
+              model: Product,
+              as: 'combo',
+              attributes: [],
+              where: { eliminado: 0 }
+            }],
+            raw: true
+          }).catch(() => [])
         : Promise.resolve([])
     ]);
+
+    const comprasByInsumoMap = new Map();
+    (comprasPorInsumo || []).forEach(c => {
+      comprasByInsumoMap.set(Number(c.idInsumo), Number(c.totalCompras || 0));
+    });
+    const inComboProdSet = new Set(
+      (combosComponentes || []).map(cb => Number(cb.idProducto)).filter(Boolean)
+    );
 
     const proveedorMap = new Map((allProveedores || []).map(pr => [Number(pr.idProveedor), pr.nombre]));
 
@@ -879,6 +916,23 @@ class ProductService {
           } : null
         }));
 
+        const totalCompras = isResaleProd && linkedInvRecord
+          ? (comprasByInsumoMap.get(Number(linkedInvRecord.idInsumo)) || 0)
+          : 0;
+        const tieneCompras = totalCompras > 0;
+        const tieneLotesActivos = isResaleProd && linkedInvLotes.some(
+          (l) => String(l.estado || '').toUpperCase() !== 'AGOTADO' && Number(l.cantidadDisponible ?? l.cantidad ?? 0) > 0
+        );
+        const stockVigenteResale = isResaleProd && linkedInvBreakdown
+          ? Number(linkedInvBreakdown.stockVigente || 0)
+          : stockDisponible;
+        const controlarStockResale = isResaleProd && linkedInvBreakdown
+          ? Boolean(linkedInvBreakdown.controlarStock)
+          : true;
+        const tieneStockActivo = isResaleProd && controlarStockResale && stockVigenteResale > 0;
+        const estaEnCombo = inComboProdSet.has(Number(p.idProducto));
+        const estaAsociado = isResaleProd && Boolean(totalVentas > 0 || tieneCompras || tieneLotesActivos || tieneStockActivo || estaEnCombo);
+
         return {
           _id: p.idProducto,
           id: p.idProducto,
@@ -894,6 +948,12 @@ class ProductService {
           motivoAgotado,
           ventas: totalVentas,
           tieneVentas: totalVentas > 0,
+          totalCompras,
+          tieneCompras,
+          tieneLotesActivos,
+          tieneStockActivo,
+          estaEnCombo,
+          estaAsociado,
           idCategoriaProducto: p.idCategoriaProducto,
           categoriaId: p.idCategoriaProducto,
           categoria: p.categoriaProducto ? p.categoriaProducto.nombre : (p.categoria || ''),
@@ -956,6 +1016,157 @@ class ProductService {
       });
   }
 
+  static _validateResaleInventoryInputs(data = {}, existingInsumo = null) {
+    const controlarStockFlag = data.controlarStock !== undefined
+      ? !(data.controlarStock === false || data.controlarStock === 0 || data.controlarStock === 'false')
+      : true;
+
+    const rawPrecioCompra = data.precioCompra !== undefined ? data.precioCompra : data.precioUnitario;
+    if (rawPrecioCompra !== undefined && rawPrecioCompra !== null && rawPrecioCompra !== '') {
+      const parsedPrecio = Number(rawPrecioCompra);
+      if (!Number.isFinite(parsedPrecio) || parsedPrecio < 0) {
+        const error = new Error('El costo de compra no puede ser negativo.');
+        error.statusCode = 400;
+        throw error;
+      }
+    }
+
+    if (controlarStockFlag && data.stockMinimo !== undefined && data.stockMinimo !== null && data.stockMinimo !== '') {
+      const parsedMin = Number(data.stockMinimo);
+      if (!Number.isFinite(parsedMin) || parsedMin < 0) {
+        const error = new Error('El stock mínimo no puede ser negativo.');
+        error.statusCode = 400;
+        throw error;
+      }
+    }
+
+    if (controlarStockFlag && data.stockMaximo !== undefined && data.stockMaximo !== null && data.stockMaximo !== '') {
+      const parsedMax = Number(data.stockMaximo);
+      if (!Number.isFinite(parsedMax) || parsedMax <= 0) {
+        const error = new Error('El stock máximo debe ser mayor a cero.');
+        error.statusCode = 400;
+        throw error;
+      }
+    }
+
+    const minVal = controlarStockFlag && data.stockMinimo !== undefined && data.stockMinimo !== null && data.stockMinimo !== ''
+      ? Math.max(0, parseFloat(data.stockMinimo) || 0)
+      : (controlarStockFlag ? (existingInsumo ? Number(existingInsumo.stockMinimo ?? 5) : 5) : 0);
+    const maxVal = controlarStockFlag && data.stockMaximo !== undefined && data.stockMaximo !== null && data.stockMaximo !== ''
+      ? Math.max(0, parseFloat(data.stockMaximo) || 0)
+      : (controlarStockFlag ? (existingInsumo ? Number(existingInsumo.stockMaximo ?? Math.max(100, minVal + 10)) : Math.max(100, minVal + 10)) : 0);
+
+    if (controlarStockFlag && maxVal <= minVal) {
+      const error = new Error('En productos de reventa, el stock máximo debe ser estrictamente mayor al stock mínimo.');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const stockActualInv = existingInsumo ? Math.max(0, Number(existingInsumo.stock || 0)) : 0;
+    if (controlarStockFlag && data.stockMaximo !== undefined && stockActualInv > 0 && maxVal + 1e-9 < stockActualInv) {
+      const error = new Error(`El stock máximo (${maxVal}) no puede ser menor al stock actual del producto (${stockActualInv}).`);
+      error.statusCode = 400;
+      throw error;
+    }
+
+    return { controlarStockFlag, minVal, maxVal };
+  }
+
+  static async _getResaleAssociations(product) {
+    if (!product) {
+      return {
+        linkedInsumo: null,
+        ventasCount: 0,
+        comprasCount: 0,
+        activeLotesCount: 0,
+        comboCount: 0,
+        stockActual: 0,
+        controlarStock: true,
+        estaAsociado: false
+      };
+    }
+
+    const requestedInsumoId = Number(product.idInsumoInventario || 0) || null;
+    let linkedInsumo = requestedInsumoId && Insumo && typeof Insumo.findByPk === 'function'
+      ? await Insumo.findByPk(requestedInsumoId).catch(() => null)
+      : null;
+    if (!linkedInsumo && Insumo && typeof Insumo.findOne === 'function') {
+      linkedInsumo = await Insumo.findOne({
+        where: { nombre: String(product.nombre || '').trim(), eliminado: 0 }
+      }).catch(() => null);
+    }
+
+    const insId = linkedInsumo ? Number(linkedInsumo.idInsumo) : null;
+    const varRows = Variante && typeof Variante.findAll === 'function'
+      ? await Variante.findAll({
+          where: { idProducto: product.idProducto },
+          attributes: ['idVariante'],
+          raw: true
+        }).catch(() => [])
+      : [];
+    const varIds = Array.from(new Set([
+      ...varRows.map(v => Number(v.idVariante)).filter(Boolean),
+      Number(product.idProducto)
+    ]));
+
+    const [ventasCount, comprasCount, activeLotesCount, comboCount] = await Promise.all([
+      DetalleVentaProducto && typeof DetalleVentaProducto.count === 'function' && varIds.length > 0
+        ? DetalleVentaProducto.count({ where: { idVariante: { [Op.in]: varIds } } }).catch(() => 0)
+        : Promise.resolve(0),
+      insId && DetalleCompraInsumo && Compra && typeof DetalleCompraInsumo.count === 'function'
+        ? DetalleCompraInsumo.count({
+            where: { idInsumo: insId },
+            include: [{
+              model: Compra,
+              attributes: [],
+              where: { estado: { [Op.notIn]: ['CANCELADA', 'ANULADA'] } }
+            }]
+          }).catch(() => 0)
+        : Promise.resolve(0),
+      insId && LoteInsumo && typeof LoteInsumo.count === 'function'
+        ? LoteInsumo.count({
+            where: {
+              idInsumo: insId,
+              estado: { [Op.ne]: 'AGOTADO' },
+              cantidadDisponible: { [Op.gt]: 0 }
+            }
+          }).catch(() => 0)
+        : Promise.resolve(0),
+      ComboProducto && typeof ComboProducto.count === 'function'
+        ? ComboProducto.count({
+            where: { idProducto: product.idProducto },
+            include: [{
+              model: Product,
+              as: 'combo',
+              attributes: [],
+              where: { eliminado: 0 }
+            }]
+          }).catch(() => 0)
+        : Promise.resolve(0)
+    ]);
+
+    const stockActual = linkedInsumo ? Math.max(0, Number(linkedInsumo.stock || 0)) : 0;
+    const controlarStock = !String(linkedInsumo?.descripcion || '').includes(NO_STOCK_TAG);
+    const estaAsociado = Boolean(
+      ventasCount > 0 ||
+      comprasCount > 0 ||
+      activeLotesCount > 0 ||
+      (controlarStock && stockActual > 0) ||
+      comboCount > 0
+    );
+
+    return {
+      linkedInsumo,
+      ventasCount,
+      comprasCount,
+      activeLotesCount,
+      comboCount,
+      stockActual,
+      controlarStock,
+      estaAsociado
+    };
+  }
+
   /**
    * Centraliza la creación/actualización del SKU de inventario (`insumo` con `esProducto = 1`)
    * para productos de tipo REVENTA administrados desde el módulo de Producción,
@@ -965,22 +1176,15 @@ class ProductService {
     if (!product) return null;
     const isDrinkCat = Number(product.idCategoriaProducto) === 4 || /bebida|gaseos|refresco/i.test(String(product.categoria || ''));
 
-    const controlarStockFlag = data.controlarStock !== undefined
-      ? !(data.controlarStock === false || data.controlarStock === 0 || data.controlarStock === 'false')
-      : true;
-
-    const minVal = controlarStockFlag && data.stockMinimo !== undefined && data.stockMinimo !== null && data.stockMinimo !== ''
-      ? Math.max(0, parseFloat(data.stockMinimo) || 0)
-      : (controlarStockFlag ? 5 : 0);
-    const maxVal = controlarStockFlag && data.stockMaximo !== undefined && data.stockMaximo !== null && data.stockMaximo !== ''
-      ? Math.max(0, parseFloat(data.stockMaximo) || 0)
-      : (controlarStockFlag ? Math.max(100, minVal + 10) : 0);
-
-    if (controlarStockFlag && maxVal <= minVal) {
-      const error = new Error('En productos de reventa, el stock máximo debe ser estrictamente mayor al stock mínimo.');
-      error.statusCode = 400;
-      throw error;
+    const requestedInsumoId = Number(data.idInsumoInventario || product.idInsumoInventario || 0) || null;
+    let targetInsumo = requestedInsumoId ? await Insumo.findByPk(requestedInsumoId).catch(() => null) : null;
+    if (!targetInsumo) {
+      targetInsumo = await Insumo.findOne({
+        where: { nombre: product.nombre.trim(), eliminado: 0 }
+      }).catch(() => null);
     }
+
+    const { controlarStockFlag, minVal, maxVal } = this._validateResaleInventoryInputs(data, targetInsumo);
 
     const precioCompraVal = data.precioCompra !== undefined && data.precioCompra !== null && data.precioCompra !== ''
       ? Math.max(0, parseFloat(data.precioCompra) || 0)
@@ -1007,13 +1211,7 @@ class ProductService {
       }
     }
 
-    const requestedInsumoId = Number(data.idInsumoInventario || product.idInsumoInventario || 0) || null;
-    let targetInsumo = requestedInsumoId ? await Insumo.findByPk(requestedInsumoId).catch(() => null) : null;
-    if (!targetInsumo) {
-      targetInsumo = await Insumo.findOne({
-        where: { nombre: product.nombre.trim(), eliminado: 0 }
-      }).catch(() => null);
-    }
+    const requestedInsumoIdNorm = requestedInsumoId; // resuelto arriba con targetInsumo
 
     const encodedDesc = encodeInsumoStockFlag(
       data.descripcionInventario !== undefined ? data.descripcionInventario : (product.descripcion || `${product.nombre} (producto de reventa)`),
@@ -1024,8 +1222,17 @@ class ProductService {
       targetInsumo.esProducto = 1;
       targetInsumo.precioVenta = Math.max(0, Number(product.precio || 0));
       if (precioCompraVal !== undefined) targetInsumo.precioUnitario = precioCompraVal;
-      if (data.unidadMedida !== undefined && Number(targetInsumo.stock || 0) <= 0) {
-        targetInsumo.unidadMedida = unidadNorm;
+      if (data.unidadMedida !== undefined) {
+        const prevUnit = normalizeUnit(targetInsumo.unidadMedida, 'und');
+        if (unidadNorm !== prevUnit) {
+          const assocInfo = await this._getResaleAssociations(product);
+          if (assocInfo.estaAsociado) {
+            const error = new Error('No se puede cambiar la unidad de medida de un producto de reventa que ya tiene stock, lotes, compras, ventas o combos asociados.');
+            error.statusCode = 400;
+            throw error;
+          }
+          targetInsumo.unidadMedida = unidadNorm;
+        }
       } else if (targetInsumo.unidadMedida) {
         targetInsumo.unidadMedida = normalizeUnit(targetInsumo.unidadMedida, 'und');
       }
@@ -1114,7 +1321,7 @@ class ProductService {
   }
 
   static async createProduct(data) {
-    await Promise.all([ensureVarianteEventoSchemaOnce(), ensureProductInventoryDomainSchemaOnce()]);
+    await Promise.all([ensureVarianteEventoSchemaOnce().catch(() => {}), ensureProductInventoryDomainSchemaOnce()]);
     const {
       nombre, precio, descripcion, imagen, categoria, adiciones,
       idCategoriaProducto, estado, configuracionCombo, itemsCombo,
@@ -1260,7 +1467,7 @@ class ProductService {
   }
 
   static async updateProduct(id, data) {
-    await Promise.all([ensureVarianteEventoSchemaOnce(), ensureProductInventoryDomainSchemaOnce()]);
+    await Promise.all([ensureVarianteEventoSchemaOnce().catch(() => {}), ensureProductInventoryDomainSchemaOnce()]);
     const p = await Product.findByPk(id);
     if (!p) {
       const error = new Error('Producto no encontrado');
@@ -1273,6 +1480,64 @@ class ProductService {
       idCategoriaProducto, configuracionCombo, itemsCombo, variantes,
       tipoProducto: rawTipoProducto, esReventa, tipoElaboracion, idInsumoInventario
     } = data;
+
+    // Validaciones de asociación para productos de REVENTA (homólogo a Insumo)
+    const expTipoPreview = String(rawTipoProducto || '').toUpperCase().trim();
+    const isResaleTarget = expTipoPreview
+      ? expTipoPreview === 'REVENTA'
+      : (esReventa === true || tipoElaboracion === 'base' || String(p.tipoProducto || '').toUpperCase().trim() === 'REVENTA');
+
+    if (isResaleTarget) {
+      const assoc = await this._getResaleAssociations(p);
+
+      // Validar campos de inventario antes de persistir cambios en el producto
+      if (
+        data.stockMinimo !== undefined ||
+        data.stockMaximo !== undefined ||
+        data.precioCompra !== undefined ||
+        data.precioUnitario !== undefined ||
+        data.controlarStock !== undefined
+      ) {
+        this._validateResaleInventoryInputs(data, assoc.linkedInsumo);
+      }
+
+      // Impedir desactivar con stock o lotes vigentes
+      if (estado !== undefined) {
+        const nextEstado = estado === 'Activo' || estado === 1 || estado === '1' ? 1 : 0;
+        const willControlStock = data.controlarStock !== undefined
+          ? !(data.controlarStock === false || data.controlarStock === 0 || data.controlarStock === 'false')
+          : assoc.controlarStock;
+        if (nextEstado === 0 && Number(p.estado) !== 0 && willControlStock && (assoc.stockActual > 0 || assoc.activeLotesCount > 0)) {
+          const error = new Error(`No se puede desactivar "${p.nombre}" mientras tenga stock disponible o lotes activos.`);
+          error.statusCode = 400;
+          throw error;
+        }
+      }
+
+      if (assoc.estaAsociado) {
+        if (nombre !== undefined && nombre.trim() && nombre.trim() !== String(p.nombre || '').trim()) {
+          const error = new Error(`No se puede cambiar el nombre de "${p.nombre}" porque ya tiene stock, lotes, compras, ventas o combos asociados.`);
+          error.statusCode = 400;
+          throw error;
+        }
+        const catChangedById = idCategoriaProducto !== undefined && idCategoriaProducto !== null && String(idCategoriaProducto).trim() !== '' && Number(idCategoriaProducto) !== Number(p.idCategoriaProducto);
+        const catChangedByName = categoria !== undefined && String(categoria).trim() !== '' && String(categoria).trim().toLowerCase() !== String(p.categoria || '').trim().toLowerCase();
+        if (catChangedById || catChangedByName) {
+          const error = new Error(`No se puede cambiar la categoría de "${p.nombre}" porque ya tiene stock, lotes, compras, ventas o combos asociados.`);
+          error.statusCode = 400;
+          throw error;
+        }
+        if (data.unidadMedida !== undefined && assoc.linkedInsumo) {
+          const prevUnit = normalizeUnit(assoc.linkedInsumo.unidadMedida, 'und');
+          const nextUnit = normalizeUnit(data.unidadMedida, 'und');
+          if (nextUnit !== prevUnit) {
+            const error = new Error('No se puede cambiar la unidad de medida de un producto de reventa que ya tiene stock, lotes, compras, ventas o combos asociados.');
+            error.statusCode = 400;
+            throw error;
+          }
+        }
+      }
+    }
 
     // Requisito 105: Coherencia de Categoría (impedir pasar comida a bebidas o viceversa)
     if (idCategoriaProducto || categoria) {

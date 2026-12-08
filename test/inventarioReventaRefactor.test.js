@@ -310,3 +310,79 @@ test('DashboardService._getInsumosStockCritico consulta columnas reales de LoteI
     Insumo.findAll = origFindAll;
   }
 });
+
+test('ProductService valida reglas de asociación e inventario en productos REVENTA (homólogo a Insumo)', async () => {
+  const { Product, Insumo, LoteInsumo, DetalleVentaProducto, DetalleCompraInsumo, ComboProducto, Variante } = models;
+  const origProdFindByPk = Product.findByPk;
+  const origInsFindByPk = Insumo.findByPk;
+  const origVarFindAll = Variante.findAll;
+  const origDetVentaCount = DetalleVentaProducto.count;
+  const origDetCompraCount = DetalleCompraInsumo.count;
+  const origLoteCount = LoteInsumo.count;
+  const origComboCount = ComboProducto.count;
+
+  try {
+    const mockProduct = {
+      idProducto: 88,
+      idCategoriaProducto: 7,
+      categoria: 'snacks',
+      nombre: 'Papitas Lays',
+      precio: 2500,
+      estado: 1,
+      tipoProducto: 'REVENTA',
+      idInsumoInventario: 601,
+      async save() { return this; }
+    };
+    const mockInsumo = {
+      idInsumo: 601,
+      nombre: 'Papitas Lays',
+      stock: 25,
+      stockMinimo: 5,
+      stockMaximo: 50,
+      unidadMedida: 'und',
+      descripcion: '',
+      esProducto: 1
+    };
+
+    Product.findByPk = async () => mockProduct;
+    Insumo.findByPk = async () => mockInsumo;
+    Variante.findAll = async () => [];
+    DetalleVentaProducto.count = async () => 0;
+    DetalleCompraInsumo.count = async () => 1;
+    LoteInsumo.count = async () => 1;
+    ComboProducto.count = async () => 0;
+
+    await assert.rejects(
+      () => ProductService.updateProduct(88, { nombre: 'Papitas Otro Nombre' }),
+      (err) => err.statusCode === 400 && /nombre/i.test(err.message)
+    );
+
+    await assert.rejects(
+      () => ProductService.updateProduct(88, { unidadMedida: 'paq' }),
+      (err) => err.statusCode === 400 && /unidad de medida/i.test(err.message)
+    );
+
+    await assert.rejects(
+      () => ProductService.updateProduct(88, { estado: 0 }),
+      (err) => err.statusCode === 400 && /desactivar/i.test(err.message)
+    );
+
+    await assert.rejects(
+      () => ProductService.updateProduct(88, { stockMaximo: 10 }),
+      (err) => err.statusCode === 400 && /stock máximo/i.test(err.message)
+    );
+
+    await assert.rejects(
+      () => ProductService.updateProduct(88, { precioCompra: -100 }),
+      (err) => err.statusCode === 400 && /costo de compra/i.test(err.message)
+    );
+  } finally {
+    Product.findByPk = origProdFindByPk;
+    Insumo.findByPk = origInsFindByPk;
+    Variante.findAll = origVarFindAll;
+    DetalleVentaProducto.count = origDetVentaCount;
+    DetalleCompraInsumo.count = origDetCompraCount;
+    LoteInsumo.count = origLoteCount;
+    ComboProducto.count = origComboCount;
+  }
+});
